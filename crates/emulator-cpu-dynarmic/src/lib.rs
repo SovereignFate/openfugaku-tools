@@ -319,6 +319,11 @@ extern "C" fn batch_instruction(word: u32) -> u32 {
         0 | 1 => {
             let extra_transfer = body & 0x0e00_0090 == 0x0000_0090 && body & 0x60 != 0;
             let single = body & 0x0e10_00d0 != 0x0000_00d0;
+            // Dynarmic rejects overlapping writeback before issuing a
+            // memory callback. Let the step use the reference ordering.
+            if !single && (!pre || writeback) && (rn == rd || rn == rd + 1) {
+                return 0;
+            }
             if extra_transfer
                 && rn != 15
                 && (if single { rd != 15 } else { rd < 14 })
@@ -420,6 +425,13 @@ fn plain_word_reaches_no_decoder(word: u32) -> bool {
         && word & 0x0fb0_f000 != 0x0320_f000
         && !(word & 0x0c10_f000 == 0x0010_f000 && (word & (1 << 25) != 0 || word & 0x90 != 0x90))
         && word & 0x0e40_0000 != 0x0840_0000
+}
+
+fn a32_indexed_transfer(word: u32) -> bool {
+    let single = word >> 25 & 7 == 2 || (word >> 25 & 7 == 3 && word & 16 == 0);
+    let extra = word & 0x0e00_0090 == 0x0000_0090 && word & 0x60 != 0;
+    let writeback = word & (1 << 24) == 0 || word & (1 << 21) != 0;
+    word >> 28 != 15 && writeback && (single || extra)
 }
 
 fn unprivileged_transfer_word(word: u32) -> bool {
@@ -722,6 +734,8 @@ struct CoreShared {
     /// Entries charged by dynarmic_run, excluding transfers sent back for replay.
     #[cfg(test)]
     native_entries: Cell<u64>,
+    #[cfg(test)]
+    direct_transfers: Cell<u64>,
     /// Thumb instructions that took the step path.
     #[cfg(test)]
     thumb_steps: Cell<u64>,
@@ -784,6 +798,7 @@ struct CoreShared {
     limit_lowered: Cell<bool>,
     replay_mmio: Cell<Option<PreparedMmio>>,
     replay_base: Cell<Option<(u32, u32)>>,
+    step_base: Cell<Option<(u32, u32)>>,
     transfer: Cell<Option<GuardedTransfer>>,
     native_generation: Cell<u64>,
     direct_pages: Cell<*mut *mut u8>,
@@ -3177,6 +3192,30 @@ impl CoreShared {
             unsafe { ffi::dynarmic_abort_access(self.inst.get()) };
             return 0;
         }
+        // Dynarmic's ARM translator writes Rn while computing the address.
+        // Hooks and devices see the original base. A guest abort needs
+        // that same base for retry. A host stop after a completed access
+        // still commits writeback.
+        if let Some((rn, original)) = self.step_base.get() {
+            let inst = self.inst.get();
+            let updated = unsafe { ffi::dynarmic_get_reg(inst, rn) };
+            unsafe { ffi::dynarmic_set_reg(inst, rn, original) };
+            let result = self.step_access(address, size, output, user_access);
+            if self.abort.get().is_none() {
+                unsafe { ffi::dynarmic_set_reg(inst, rn, updated) };
+            }
+            return result;
+        }
+        self.step_access(address, size, output, user_access)
+    }
+
+    fn step_access(
+        &self,
+        address: u32,
+        size: usize,
+        output: Option<u64>,
+        user_access: bool,
+    ) -> u64 {
         if self.fault.borrow().is_some() || self.abort.get().is_some() {
             return 0;
         }
@@ -3245,6 +3284,18 @@ impl CoreShared {
                 );
                 return 0;
             }
+        }
+        // Unlike LDRD, LDREXD publishes both destinations together. Its
+        // RAM watch is one 64-bit access, but the device bus is word-wide.
+        if size == 8 && matches!(mapping, Mapping::Mmio { .. }) && !self.thumb_only {
+            let low = self.step_access(address, 4, output.map(|v| v & 0xffff_ffff), user_access);
+            let high = self.step_access(
+                address.wrapping_add(4),
+                4,
+                output.map(|v| v >> 32),
+                user_access,
+            );
+            return low & 0xffff_ffff | high << 32;
         }
         self.observe_memory(access, address, size as i32, output.unwrap_or(0) as i64);
         match (mapping, output) {
@@ -3514,6 +3565,8 @@ impl Core {
             #[cfg(test)]
             native_entries: Cell::new(0),
             #[cfg(test)]
+            direct_transfers: Cell::new(0),
+            #[cfg(test)]
             thumb_steps: Cell::new(0),
             single_blocks: Cell::new(false),
             #[cfg(test)]
@@ -3562,6 +3615,7 @@ impl Core {
             limit_lowered: Cell::new(false),
             replay_mmio: Cell::new(None),
             replay_base: Cell::new(None),
+            step_base: Cell::new(None),
             transfer: Cell::new(None),
             native_generation: Cell::new(0),
             direct_pages: Cell::new(std::ptr::null_mut()),
@@ -3621,6 +3675,7 @@ impl Core {
             read: Self::read,
             timed_read32: Self::timed_read32,
             write: Self::write,
+            write_exclusive: Self::write_exclusive,
             observe_write: Self::observe_write,
         };
 
@@ -4123,6 +4178,83 @@ impl Core {
         Ok(Some(false))
     }
 
+    /// Execute stepped LDRD/STRD as two word accesses. Keep the native
+    /// guarded RAM path. The JIT's one 64-bit operation cannot expose Rt
+    /// between callbacks and rejects some overlapping register pairs.
+    fn step_doubleword(&self, pc: u32, cpsr: u32, word: u32) -> Result<bool, ExecutionError> {
+        let thumb = cpsr & 0x20 != 0;
+        let (transfer, first, second) = if thumb {
+            let Some(transfer) = armv7a::abort::thumb_doubleword(self, pc, word)? else {
+                return Ok(false);
+            };
+            (transfer, word >> 28, word >> 24 & 15)
+        } else {
+            if word >> 28 == 15
+                || word & 0x0e10_00d0 != 0x0000_00d0
+                || word & 0x0120_0000 == 0x0020_0000
+            {
+                return Ok(false);
+            }
+            let first = word >> 12 & 15;
+            if first & 1 != 0 {
+                return Ok(false);
+            }
+            (armv7a::abort::transfer(self, pc, word)?, first, first + 1)
+        };
+        if first == 15 || second == 15 || matches!(transfer.writeback, Some((15, _))) {
+            return Ok(false);
+        }
+        // The R5 MPU checks permissions without remapping addresses.
+        // Preserve its existing RAM and TCM transfers. Only device words
+        // need the two callbacks with Rt visible between them.
+        if self.model == Model::CortexR5F
+            && ![transfer.address, transfer.address.wrapping_add(4)]
+                .into_iter()
+                .any(|address| {
+                    matches!(
+                        self.shared.mapping(address.into(), 4),
+                        Some((Mapping::Mmio { .. }, _))
+                    )
+                })
+        {
+            return Ok(false);
+        }
+        let in_it = thumb && cpsr & athumb::IT != 0;
+        if !in_it || arm::thumb::condition_passed(cpsr) {
+            let convert = |v: u32| if cpsr & 0x200 != 0 { v.swap_bytes() } else { v };
+            let store = transfer.access == Access::Write;
+            for (address, reg) in [
+                (transfer.address, first),
+                (transfer.address.wrapping_add(4), second),
+            ] {
+                let output = store.then(|| u64::from(convert(self.reg(reg))));
+                let value = self.shared.step_access(address, 4, output, false);
+                if self.shared.abort.get().is_some() {
+                    return Ok(true);
+                }
+                if self.shared.fault.borrow().is_some() {
+                    // Unicorn reports a refused store after advancing the
+                    // PC and base. A refused load stays on the instruction.
+                    if !store {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                if !store {
+                    self.set_reg(reg, convert(value as u32));
+                }
+            }
+            if let Some((rn, base)) = transfer.writeback {
+                self.set_reg(rn as u32, base);
+            }
+        }
+        if in_it {
+            unsafe { ffi::dynarmic_set_cpsr(self.inst, arm::thumb::advance_it(cpsr)) };
+        }
+        self.set_reg(15, pc.wrapping_add(4));
+        Ok(true)
+    }
+
     fn enter_data_abort(
         &self,
         address: u32,
@@ -4420,6 +4552,44 @@ impl Core {
     unsafe extern "C" fn write(user_data: *mut c_void, address: u32, size: u32, value: u64) {
         let shared = unsafe { &*user_data.cast::<CoreShared>() };
         shared.access(address, size as usize, Some(value));
+    }
+
+    unsafe extern "C" fn write_exclusive(
+        data: *mut c_void,
+        address: u32,
+        size: u32,
+        value: u64,
+        expected: u64,
+        handled: *mut bool,
+    ) -> bool {
+        let shared = unsafe { &*data.cast::<CoreShared>() };
+        // This callback handles the JIT monitor for a Cortex-A7 whose exclusives no board owns:
+        // a standalone core, and a serial board with an isolated caller or
+        // a policy other than Exact. The Exact board completes exclusives
+        // with its own monitor. Parallel RAM has an
+        // atomic path of its own and is refused here, because the
+        // write-back below must never run beside a concurrently running
+        // core: it could overwrite a peer's store.
+        if shared.thumb_only || shared.rprofile.is_some() || shared.parallel_ram.get() {
+            return false;
+        }
+        unsafe { *handled = true };
+        // Device callbacks can return a full word for a subword read.
+        // Truncate just as the JIT did for the matching load-exclusive.
+        let mask = u64::MAX >> (64 - size * 8);
+        let current = shared.step_access(address, size as usize, None, false) & mask;
+        if shared.abort.get().is_some() || shared.fault.borrow().is_some() {
+            return false;
+        }
+        // Unicorn's compare-exchange, when it does not run cores in
+        // parallel, writes the observed value back on mismatch. Both a RAM
+        // watch and a device see that bus cycle, so it is copied here. It
+        // is the reference engine's behavior, not the architecture's.
+        // A cleared reservation never reaches this callback.
+        let matches = current == expected;
+        let store = if matches { value } else { current };
+        shared.step_access(address, size as usize, Some(store), false);
+        matches && shared.abort.get().is_none() && shared.fault.borrow().is_none()
     }
 
     unsafe extern "C" fn observe_write(user_data: *mut c_void, address: u32, size: u32) {
@@ -5762,6 +5932,10 @@ impl Cpu for Core {
                     let completed = self.complete_mmio(state, instruction, address, prepared);
                     self.shared.thumb_stepping.set(false);
                     if completed {
+                        #[cfg(test)]
+                        self.shared
+                            .direct_transfers
+                            .set(self.shared.direct_transfers.get() + 1);
                         check_irq = true;
                         if self.shared.stopped.get() {
                             break ffi::DynarmicExitReason::Stopped;
@@ -6210,8 +6384,46 @@ impl Cpu for Core {
                 unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
                 executed = 1;
                 ffi::DynarmicExitReason::Timeout
+            } else if self.step_doubleword(pc, cpsr, word)? {
+                executed = 1;
+                if self.shared.stopped.get() {
+                    ffi::DynarmicExitReason::Stopped
+                } else {
+                    ffi::DynarmicExitReason::Timeout
+                }
             } else {
-                unsafe { ffi::dynarmic_step(self.inst, &mut executed) }
+                // VFP multiple transfers use the same early writeback
+                // in both encodings. T32 stores the halfwords reversed.
+                let encoding = if thumb { word.rotate_left(16) } else { word };
+                let vfp_writeback = encoding & 0x0e20_0e00 == 0x0c20_0a00;
+                if self.model == Model::CortexA7
+                    && (vfp_writeback || !thumb && a32_indexed_transfer(word))
+                {
+                    let rn = (encoding >> 16) & 15;
+                    self.shared.step_base.set(Some((rn, self.reg(rn))));
+                }
+                // JIT store-exclusive callbacks return only success/failure.
+                // On a permission abort the JIT still writes failure to Rd
+                // and retires the instruction. Undo both before deriving
+                // LR_abt and SPSR from the faulting instruction.
+                let rd = if self.model != Model::CortexA7 || self.board_owns_instructions.get() {
+                    None
+                } else if thumb {
+                    armv7a::abort::thumb_store_exclusive(word).map(|(rd, _, _)| rd)
+                } else {
+                    (word & 0x0f90_0ff0 == 0x0180_0f90).then_some(word >> 12 & 15)
+                };
+                let saved = rd.map(|rd| (rd, self.reg(rd)));
+                let status = unsafe { ffi::dynarmic_step(self.inst, &mut executed) };
+                self.shared.step_base.set(None);
+                if let Some((rd, value)) = saved
+                    && self.shared.abort.get().is_some()
+                {
+                    unsafe { ffi::dynarmic_set_cpsr(self.inst, cpsr) };
+                    self.set_reg(rd, value);
+                    self.set_reg(15, pc);
+                }
+                status
             };
             self.shared.thumb_stepping.set(false);
 
@@ -6573,23 +6785,55 @@ mod tests {
     use super::*;
 
     mod budget_tails;
+    mod transfers;
 
     #[test]
     fn replayed_device_transfers_match_unicorn() {
         use fujimod_emulator_cpu_unicorn::{Library, aprofile};
-        type Log = Vec<(u64, u32, Option<u64>)>;
+        #[derive(Debug, PartialEq, Eq)]
+        struct Access {
+            transfer: (u64, u32, Option<u64>),
+            registers: [u64; 5],
+            entered: u64,
+        }
+        struct Device<'a> {
+            cpu: &'a dyn Cpu,
+            log: Vec<Access>,
+        }
+        impl Device<'_> {
+            fn record(&mut self, offset: u64, width: u32, value: Option<u64>) {
+                let mut registers = [0; 5];
+                self.cpu
+                    .read_scalars(
+                        &[
+                            Register::Pc,
+                            arm::CORE[0],
+                            arm::CORE[1],
+                            arm::CORE[2],
+                            arm::CORE[3],
+                        ],
+                        &mut registers,
+                    )
+                    .unwrap();
+                self.log.push(Access {
+                    transfer: (offset, width, value),
+                    registers,
+                    entered: self.cpu.instruction_progress().unwrap(),
+                });
+            }
+        }
         unsafe fn read(offset: u64, width: u32, data: *mut c_void) -> u64 {
-            unsafe { &mut *data.cast::<Log>() }.push((offset, width, None));
+            unsafe { &mut *data.cast::<Device>() }.record(offset, width, None);
             0x1234_abcd
         }
         unsafe fn write(offset: u64, width: u32, value: u64, data: *mut c_void) {
-            unsafe { &mut *data.cast::<Log>() }.push((offset, width, Some(value)));
+            unsafe { &mut *data.cast::<Device>() }.record(offset, width, Some(value));
         }
-        fn run(cpu: &dyn Cpu) -> (Log, [u64; 3], Option<u64>) {
+        fn run(cpu: &dyn Cpu, thumb: bool, code: &[u32]) -> (Vec<Access>, [u64; 5], Option<u64>) {
             cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
             cpu.map_zeroed(0, 4096, 7).unwrap();
-            let mut log = Log::new();
-            // The callbacks run synchronously and are removed before log moves.
+            let mut device = Device { cpu, log: vec![] };
+            // The callbacks run synchronously and are removed before device moves.
             unsafe {
                 cpu.map_mmio(
                     0x8000,
@@ -6597,51 +6841,115 @@ mod tests {
                     Mmio {
                         read,
                         write,
-                        data: (&raw mut log).cast(),
+                        data: (&raw mut device).cast(),
                     },
                 )
                 .unwrap();
             }
-            cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
-                .unwrap();
+            cpu.write_register(
+                arm::CPSR,
+                &(if thumb { 0xf3u32 } else { 0xd3 }).to_le_bytes(),
+            )
+            .unwrap();
             cpu.write_register(arm::CORE[0], &0x8000u32.to_le_bytes())
                 .unwrap();
-            let code = [
-                0xe5d0_1001u32, // ldrb r1,[r0,#1]
-                0xe580_1004,    // str r1,[r0,#4]
-                0xe590_2008,    // ldr r2,[r0,#8]
-                0xe5c0_2002,    // strb r2,[r0,#2]
-                0xe281_1001,    // add r1,r1,#1
-            ];
-            for (i, word) in code.into_iter().enumerate() {
+            for (i, word) in code.iter().enumerate() {
                 cpu.write_memory(4 * i as u64, &word.to_le_bytes()).unwrap();
             }
             cpu.set_loop_window(true).unwrap();
             let exit = cpu
                 .run(Run {
-                    begin: 0,
+                    begin: u64::from(thumb),
                     until: None,
                     watchdog_us: 0,
                     instructions: Some(code.len()),
                 })
                 .unwrap();
             assert!(matches!(exit, Exit::Stopped), "{exit:?}");
-            let mut regs = [0; 3];
-            cpu.read_scalars(&[arm::CORE[1], arm::CORE[2], Register::Pc], &mut regs)
-                .unwrap();
+            let mut regs = [0; 5];
+            cpu.read_scalars(
+                &[
+                    Register::Pc,
+                    arm::CORE[0],
+                    arm::CORE[1],
+                    arm::CORE[2],
+                    arm::CORE[3],
+                ],
+                &mut regs,
+            )
+            .unwrap();
             let progress = cpu.instruction_progress();
             cpu.unmap(0x8000, 4096).unwrap();
-            (log, regs, progress)
+            (device.log, regs, progress)
         }
-        let raw = Library::linked()
-            .unwrap()
-            .open(Model::CortexA7, 1 << 20)
-            .unwrap();
-        let reference = aprofile::Core::new(raw, Default::default()).unwrap();
-        let expected = run(&reference);
-        assert_eq!(expected.0.len(), 4);
-        assert_eq!(expected.1, [0xce, 0x1234_abcd, 20]);
-        assert_eq!(run(&Core::new(Model::CortexA7).unwrap()), expected);
+        fn reference() -> aprofile::Core {
+            let raw = Library::linked()
+                .unwrap()
+                .open(Model::CortexA7, 1 << 20)
+                .unwrap();
+            aprofile::Core::new(raw, Default::default()).unwrap()
+        }
+        let code = [
+            0xe5d0_1001u32, // ldrb r1,[r0,#1]
+            0xe580_1004,    // str r1,[r0,#4]
+            0xe590_2008,    // ldr r2,[r0,#8]
+            0xe5c0_2002,    // strb r2,[r0,#2]
+            0xe490_3004,    // ldr r3,[r0],#4 (writeback requires a step)
+            0xe281_1001,    // add r1,r1,#1
+        ];
+        let expected = run(&reference(), false, &code);
+        // The callback sees the current PC and counts this entry, before
+        // the load destination or the post-indexed base changes.
+        assert_eq!(expected.0.len(), 5);
+        for (i, access) in expected.0.iter().enumerate() {
+            assert_eq!(access.registers[0], 4 * i as u64);
+            assert_eq!(access.entered, i as u64 + 1);
+        }
+        assert_eq!(expected.0[0].registers, [0, 0x8000, 0, 0, 0]);
+        assert_eq!(expected.0[1].registers, [4, 0x8000, 0xcd, 0, 0]);
+        assert_eq!(expected.0[4].registers, [16, 0x8000, 0xcd, 0x1234_abcd, 0]);
+        assert_eq!(expected.1, [24, 0x8004, 0xce, 0x1234_abcd, 0x1234_abcd]);
+        assert_eq!(expected.2, Some(6));
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        assert_eq!(run(&cpu, false, &code), expected);
+        assert_eq!(cpu.shared.direct_transfers.get(), 4);
+
+        // Each column is the same sequence in ARM and wide Thumb encodings.
+        // Keep the base aligned for the next access and overwrite it last.
+        let pairs: [[u32; 2]; 9] = [
+            [0xe490_3004, 0x3b04_f850], // ldr r3,[r0],#4
+            [0xe5b0_2004, 0x2f04_f850], // ldr r2,[r0,#4]!
+            [0xe480_3004, 0x3b04_f840], // str r3,[r0],#4
+            [0xe4d0_1001, 0x1b01_f810], // ldrb r1,[r0],#1
+            [0xe5e0_1001, 0x1f01_f800], // strb r1,[r0,#1]!
+            [0xe0d0_10b2, 0x1b02_f830], // ldrh r1,[r0],#2
+            [0xe1e0_10b2, 0x1f02_f820], // strh r1,[r0,#2]!
+            [0xe590_0002, 0x0002_f8d0], // ldr r0,[r0,#2] (no writeback)
+            [0xe281_1001, 0x0101_f101], // add r1,r1,#1
+        ];
+        for thumb in [false, true] {
+            let code = pairs.map(|pair| pair[usize::from(thumb)]);
+            let expected = run(&reference(), thumb, &code);
+            assert_eq!(expected.0.len(), 8);
+            let core = Core::new(Model::CortexA7).unwrap();
+            assert_eq!(run(&core, thumb, &code), expected, "thumb={thumb}");
+        }
+
+        // Compare every device call, including the register state during
+        // each word of a doubleword transfer.
+        let doublewords: [[u32; 2]; 3] = [
+            [0xe0c0_20d8, 0x2302_e8f0], // ldrd r2,r3,[r0],#8
+            [0xe0c0_20f8, 0x2302_e8e0], // strd r2,r3,[r0],#8
+            [0xe281_1001, 0x0101_f101], // add r1,r1,#1
+        ];
+        let compare = |cpu: &dyn Cpu, thumb: bool| {
+            let code = doublewords.map(|pair| pair[usize::from(thumb)]);
+            run(cpu, thumb, &code)
+        };
+        let expected = [false, true].map(|thumb| compare(&reference(), thumb));
+        let actual =
+            [false, true].map(|thumb| compare(&Core::new(Model::CortexA7).unwrap(), thumb));
+        assert_eq!(actual, expected);
     }
 
     #[test]

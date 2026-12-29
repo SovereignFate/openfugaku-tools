@@ -87,6 +87,7 @@ pub struct DynarmicCallbacks {
     pub read: unsafe extern "C" fn(*mut c_void, u32, u32) -> u64,
     pub timed_read32: unsafe extern "C" fn(*mut c_void, u32, u64) -> u32,
     pub write: unsafe extern "C" fn(*mut c_void, u32, u32, u64),
+    pub write_exclusive: unsafe extern "C" fn(*mut c_void, u32, u32, u64, u64, *mut bool) -> bool,
     pub observe_write: unsafe extern "C" fn(*mut c_void, u32, u32),
 }
 
