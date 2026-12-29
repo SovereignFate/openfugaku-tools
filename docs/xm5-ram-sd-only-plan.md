@@ -1,7 +1,7 @@
 # X-M5 non-destructive workflow — RAM / SD-boot only
 
 **Branch:** `xm5-ram-sd-only` · **Camera:** Fujifilm X-M5 (`04cb:030c`, firmware `xm5-130`, SoC XP5)
-**Status:** executing — P1 complete (2026-12-28) · **Camera state:** 100% stock, zero internal writes so far.
+**Status:** executing — P1 complete (2026-12-28), P2 complete (2026-12-29: RAM dump + whole-flash backup, both hash-verified) · **Camera state:** 100% stock, zero internal writes — empirically confirmed 2026-12-29 (whole-flash sha256 `b69eb6bf…e55`; Unit-1 = December stock record `1dba42da…59a`; the autostart patch was never installed on this unit).
 
 **Working agreements (owner, 2026-12-28):** only safe reversible work; keep it local — no draft PRs
 until substantial work is done. Commits and branch pushes continue per house rules.
@@ -146,7 +146,7 @@ stops after step 2."*
   cargo run -p fujimod-workflows --example flash_reader_plan -- ARTIFACT.json
   ```
 
-- **P2e — live whole-flash backup** (borrows debug access in RAM, reads flash out, restores):
+- **P2e — live whole-flash backup** (borrows debug access in RAM, reads flash out, restores) · **complete 2026-12-29**:
 
   ```sh
   FUJIMOD_USB_DEVICE=<bus-port-hex> cargo run -p fujimod-workflows --example flash_backup -- \
@@ -156,6 +156,15 @@ stops after step 2."*
   `--execute` runs one stock call per page; `--spare` / `--pages` read subsets
   (`crates/workflows/examples/flash_backup.rs`). Verify integrity by hashing in offset order (per the
   xp5 tests). Device selection uses `FUJIMOD_USB_DEVICE` (bus-port hex) or `FUJIMOD_USB_PROXY_URL`.
+  **Result (2026-12-29):** complete — 134,217,728 bytes in 32.7 s via the committed xp5-cmd-callback
+  reader (device key `003-0103`; bus ids are zero-padded), `complete: true`, firmware sha `0ee53160…`
+  verified, whole-dump sha256 `b69eb6bf950f86557f9672ba966ca06bb57fa1c5befa22c2f481cbe4c7178e55`
+  (`/tmp/opencode/xm5-flash-backup/{flash.bin,result.json}`). **Verdict — camera is 100% stock:**
+  Unit-1 (`0x40000..0x7ffff`) sha256 `1dba42da9dffcbdcd5c22f2bd22188f1ff518a966cc5dbf04020350560fec59a`
+  equals the December stock record (x70view `research/xm5-130/sd-autostart.md`: Unit-1 `0x40000` stock
+  `1dba42da…59a`); word `@0x40000` = `0xaa1f03e1` (stock, not the patched `0x140061ac`); reset-stage
+  CRC-32 `0x77a3847c` matches. The 2026-12-05/06 autostart patch was verified on a different X-M5 —
+  this unit was never written.
 - **P2f — exit = pull the battery.** The camera returns to stock.
 
 ### P3 — SD-card Fujimod (SD-boot only) · *no internal writes*
@@ -197,7 +206,7 @@ stop when uncertain.
 
 ## 7. Success criteria
 
-- A deep backup (whole flash + memory + boot ROM) exists and verifies.
+- A deep backup (whole flash + memory + boot ROM) exists and verifies. — **met 2026-12-29**: `/tmp/opencode/xm5-flash-backup/flash.bin` (sha `b69eb6bf…`), `/tmp/opencode/xm5-state-dump/{dram.bin,boot-rom.bin,boot-sram.bin}`.
 - The boot-ROM identity is captured ⇒ the emulator boots past "Started".
 - Fujimod boots from SD on real hardware, with state on the card.
 - At any point, pulling the battery returns the camera to stock.
