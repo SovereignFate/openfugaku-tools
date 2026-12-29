@@ -4420,6 +4420,24 @@ mod tests {
     }
 
     #[test]
+    fn gfx_power_controller_uses_its_declared_spi2_select() {
+        use super::{catalog_dram, device_windows};
+        use fujimod_catalog_resolution::ResolvedConfiguration;
+
+        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+        let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
+        let spi = windows.iter().find(|window| window.base == 0xff91_2000).unwrap();
+        let endpoints = spi.options["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints[0].as_table().unwrap();
+        let select = endpoint["select"].as_table().unwrap();
+        assert_eq!(select["port"].as_integer(), Some(11));
+        assert_eq!(select["pin"].as_integer(), Some(6));
+        assert_eq!(select["active_high"].as_bool(), Some(true));
+        assert_eq!(endpoint["part"]["kind"].as_str(), Some("power-controller"));
+    }
+
+    #[test]
     fn companion_backend_uses_available_dynarmic_and_preserves_overrides() {
         use super::{RunCpuBackend, companion_backend};
 
