@@ -4409,10 +4409,7 @@ mod tests {
         for (id, has_latch) in [("gfx100ii-251", false), ("xs20-330", true)] {
             let resolved = ResolvedConfiguration::bundled(id).unwrap();
             let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
-            let gpio = windows
-                .iter()
-                .find(|window| window.kind == "gpio")
-                .unwrap();
+            let gpio = windows.iter().find(|window| window.kind == "gpio").unwrap();
             assert_eq!(gpio.base, 0xff90_7000, "{id}");
             assert_eq!(gpio.options.contains_key("power_latch"), has_latch, "{id}");
             assert!(gpio.options.contains_key("pad_model"), "{id}");
@@ -4426,7 +4423,10 @@ mod tests {
 
         let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
         let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
-        let spi = windows.iter().find(|window| window.base == 0xff91_2000).unwrap();
+        let spi = windows
+            .iter()
+            .find(|window| window.base == 0xff91_2000)
+            .unwrap();
         let endpoints = spi.options["endpoints"].as_array().unwrap();
         assert_eq!(endpoints.len(), 1);
         let endpoint = endpoints[0].as_table().unwrap();
