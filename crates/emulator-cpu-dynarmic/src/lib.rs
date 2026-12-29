@@ -4223,6 +4223,10 @@ impl Core {
         if !in_it || arm::thumb::condition_passed(cpsr) {
             let convert = |v: u32| if cpsr & 0x200 != 0 { v.swap_bytes() } else { v };
             let store = transfer.access == Access::Write;
+            // An aborted load leaves the base as it was, also when the
+            // first word has already been loaded into it.
+            let base = if thumb { word & 15 } else { word >> 16 & 15 };
+            let original = self.reg(base);
             for (address, reg) in [
                 (transfer.address, first),
                 (transfer.address.wrapping_add(4), second),
@@ -4230,6 +4234,9 @@ impl Core {
                 let output = store.then(|| u64::from(convert(self.reg(reg))));
                 let value = self.shared.step_access(address, 4, output, false);
                 if self.shared.abort.get().is_some() {
+                    if !store && first == base {
+                        self.set_reg(base, original);
+                    }
                     return Ok(true);
                 }
                 if self.shared.fault.borrow().is_some() {

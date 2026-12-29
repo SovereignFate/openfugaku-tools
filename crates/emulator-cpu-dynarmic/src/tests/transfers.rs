@@ -13,6 +13,9 @@ enum Target {
     Refused(bool),
     Abort(bool),
     Retry { device: bool },
+    // RAM up to the end of the translated section, so the second word of
+    // a doubleword aborts.
+    RamAbort { watched: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,6 +163,7 @@ fn run(cpu: &dyn TransferCpu, thumb: bool, code: &[u32], target: Target) -> Trac
     let base = match target {
         Target::Abort(second) | Target::Refused(second) => 0x100000 - 4 * u32::from(second),
         Target::Retry { .. } => 0x1ff010,
+        Target::RamAbort { .. } => 0x100000 - 4,
         _ => PAGE as u32,
     };
     set(arm::CORE[0], base);
@@ -182,14 +186,20 @@ fn run(cpu: &dyn TransferCpu, thumb: bool, code: &[u32], target: Target) -> Trac
     let data = (&raw mut probe).cast();
     let ram = matches!(
         target,
-        Target::Ram | Target::ReadOnly | Target::Retry { device: false }
+        Target::Ram | Target::ReadOnly | Target::Retry { device: false } | Target::RamAbort { .. }
     );
     // Both registrations are synchronous and removed before the probe moves.
     let hook = if ram {
         cpu.map_zeroed(PAGE, 4096, 7).unwrap();
         cpu.write_memory(PAGE, &0x8765_4321_1234_abcdu64.to_le_bytes())
             .unwrap();
-        if matches!(target, Target::Retry { .. }) {
+        if matches!(target, Target::RamAbort { .. }) {
+            cpu.write_memory(PAGE + 0xffc, &0x8765_4321u32.to_le_bytes())
+                .unwrap();
+        }
+        if matches!(target, Target::RamAbort { watched: false }) {
+            None
+        } else if matches!(target, Target::Retry { .. }) {
             cpu.write_memory(PAGE + 16, &0x8765_4321_1234_abcdu64.to_le_bytes())
                 .unwrap();
             None
@@ -213,7 +223,7 @@ fn run(cpu: &dyn TransferCpu, thumb: bool, code: &[u32], target: Target) -> Trac
     };
     if matches!(
         target,
-        Target::Abort(_) | Target::ReadOnly | Target::Retry { .. }
+        Target::Abort(_) | Target::ReadOnly | Target::Retry { .. } | Target::RamAbort { .. }
     ) {
         // Only section zero is translated. The fault can precede or follow
         // the last device word in that section.
@@ -437,6 +447,37 @@ fn overlapping_destinations() {
 #[test]
 fn second_destination_base() {
     compare(&[[0xe1c0_20d0, 0x2000_e9d0]], &[Target::Device]);
+}
+// LDRD r0, r1, [r0]. When the second word aborts, the first has been read
+// but the base keeps its value, so the handler can map the page and retry.
+// The reference engine cannot diagnose this abort and stops with an error,
+// so the expected state is the architecture's and not a second run.
+#[test]
+fn first_destination_base_survives_a_second_word_abort() {
+    for target in [
+        Target::Abort(true),
+        Target::RamAbort { watched: false },
+        Target::RamAbort { watched: true },
+    ] {
+        for thumb in [false, true] {
+            let code = [[0xe1c0_00d0u32, 0x0100_e9d0][usize::from(thumb)]];
+            let trace = run(&Core::new(Model::CortexA7).unwrap(), thumb, &code, target);
+            let context = format!("{target:?} thumb={thumb}");
+            assert_eq!(trace.end.regs[0], 0xffffc, "{context}");
+            assert_eq!(trace.end.regs[1], 0, "{context}");
+            assert_eq!(trace.end.regs[14], 8, "{context}");
+            assert_eq!(trace.exceptions.data_abort, 1, "{context}");
+            let abort = trace.abort.unwrap();
+            assert_eq!((abort.dfar, abort.dfsr & 15), (0x100000, 5), "{context}");
+        }
+    }
+}
+#[test]
+fn first_destination_base_with_ram_and_a_refused_second_word() {
+    compare(
+        &[[0xe1c0_00d0, 0x0100_e9d0]],
+        &[Target::Ram, Target::Refused(true)],
+    );
 }
 #[test]
 fn watches_exclusive() {
