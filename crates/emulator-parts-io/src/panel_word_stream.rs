@@ -102,6 +102,16 @@ impl PanelStream {
         self.link.select(now, selected)
     }
 
+    /// The declared bit period of the link.
+    pub fn bit_period_ns(&self) -> u64 {
+        self.bit_period_ns
+    }
+
+    /// The declared opcode lists.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
     /// The link can take one more payload word now.
     pub fn ready(&self) -> bool {
         self.link.ready()
@@ -159,19 +169,25 @@ impl PanelStream {
         .with_children(vec![self.link.checkpoint()?]))
     }
 
-    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+    pub fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
         let [link] = saved.children() else {
             return Err("panel word stream checkpoint requires one link".into());
         };
         if !saved.blobs().is_empty() {
             return Err("panel word stream checkpoint has unexpected blobs".into());
         }
-        let (period, options, state): (u64, Options, State) = saved.decode("panel-word-stream")?;
+        let (period, options, _): (u64, Options, State) = saved.decode("panel-word-stream")?;
         if period != self.bit_period_ns || options != self.options {
             return Err("panel word stream clock or opcode declaration differs".into());
         }
+        self.link.validate_checkpoint(link)
+    }
+
+    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+        self.validate_checkpoint(saved)?;
+        let (_, _, state): (u64, Options, State) = saved.decode("panel-word-stream")?;
         let mut restored = Link::new(self.bit_period_ns, self.peer().options().clone())?;
-        restored.restore_checkpoint(link)?;
+        restored.restore_checkpoint(&saved.children()[0])?;
         self.state = state;
         self.link = restored;
         Ok(())

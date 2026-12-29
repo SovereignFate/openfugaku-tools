@@ -1008,6 +1008,7 @@ class BlockDeviceVariant89(TypedDict, total=False):
     basis: Required[str]
     channels: Required[int]
     model: Required[Literal["input_capture"]]
+    panel: NotRequired[CapturePanel | None]
     transmit_requests: NotRequired[list[CaptureTransmit]]
 
 
@@ -1329,6 +1330,18 @@ class CacheSynchronization(TypedDict, total=False):
     data_clean: Required[int]
     instruction_barrier: Required[int]
     instruction_invalidate: Required[int]
+
+
+class CapturePanel(TypedDict, total=False):
+    bit_period_ns: Required[int]
+    channel: Required[int]
+    columns: Required[int]
+    control_opcodes: Required[list[int]]
+    initial_high: Required[bool]
+    one_is_white: Required[bool]
+    payload_opcodes: Required[list[int]]
+    rows: Required[int]
+    selected_at_reset: Required[bool]
 
 
 class CaptureScope(TypedDict, total=False):

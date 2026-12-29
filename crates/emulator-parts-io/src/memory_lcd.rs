@@ -193,10 +193,17 @@ impl MemoryLcd {
         )
     }
 
-    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+    pub fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
         if !saved.children().is_empty() || saved.blobs().len() != 1 {
             return Err("memory LCD checkpoint requires one raster blob".into());
         }
+        let (options, mut state): (Options, State) = saved.decode("memory-lcd")?;
+        state.pixels = saved.blobs()[0].to_vec();
+        self.validate_state(&options, &state)
+    }
+
+    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+        self.validate_checkpoint(saved)?;
         let (options, mut state): (Options, State) = saved.decode("memory-lcd")?;
         state.pixels = saved.blobs()[0].to_vec();
         self.restore(&options, state)

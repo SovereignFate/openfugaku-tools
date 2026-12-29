@@ -2053,6 +2053,7 @@ fn block_window(
         BlockDevice::InputCapture {
             channels,
             transmit_requests,
+            panel,
             ..
         } => {
             options.insert("channels".into(), integer(u64::from(*channels)));
@@ -2071,6 +2072,36 @@ fn block_window(
                             .collect(),
                     ),
                 );
+            }
+            if let Some(panel) = panel {
+                let opcodes = |values: &[u16]| {
+                    toml::Value::Array(
+                        values
+                            .iter()
+                            .map(|value| integer(u64::from(*value)))
+                            .collect(),
+                    )
+                };
+                let mut table = toml::Table::new();
+                table.insert("channel".into(), integer(u64::from(panel.channel)));
+                table.insert("bit_period_ns".into(), integer(panel.bit_period_ns));
+                table.insert(
+                    "selected_at_reset".into(),
+                    toml::Value::Boolean(panel.selected_at_reset),
+                );
+                table.insert("columns".into(), integer(u64::from(panel.columns)));
+                table.insert("rows".into(), integer(u64::from(panel.rows)));
+                table.insert(
+                    "one_is_white".into(),
+                    toml::Value::Boolean(panel.one_is_white),
+                );
+                table.insert(
+                    "initial_high".into(),
+                    toml::Value::Boolean(panel.initial_high),
+                );
+                table.insert("payload_opcodes".into(), opcodes(&panel.payload_opcodes));
+                table.insert("control_opcodes".into(), opcodes(&panel.control_opcodes));
+                options.insert("panel".into(), toml::Value::Table(table));
             }
             if let Some(stage) = selection
                 .body

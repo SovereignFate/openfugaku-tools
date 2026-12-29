@@ -114,7 +114,7 @@ impl Link {
         )
     }
 
-    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+    pub fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
         let [peer] = saved.children() else {
             return Err("memory LCD link checkpoint requires one peer".into());
         };
@@ -131,12 +131,21 @@ impl Link {
         {
             return Err("memory LCD link checkpoint state or clock differs".into());
         }
-        let mut restored = MemoryLcd::new(self.peer.options().clone())?;
-        restored.restore_checkpoint(peer)?;
+        self.peer.validate_checkpoint(peer)?;
         if let Some(pending) = &state.pending {
-            restored.validate_word(pending.word)?;
+            // A held word is valid in the context of the peer state it will be
+            // written into, so probe that restored state, not this link's peer.
+            let mut probe = MemoryLcd::new(self.peer.options().clone())?;
+            probe.restore_checkpoint(peer)?;
+            probe.validate_word(pending.word)?;
         }
-        self.peer = restored;
+        Ok(())
+    }
+
+    pub fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
+        self.validate_checkpoint(saved)?;
+        let (_, state): (u64, State) = saved.decode("memory-lcd-link")?;
+        self.peer.restore_checkpoint(&saved.children()[0])?;
         self.state = state;
         Ok(())
     }

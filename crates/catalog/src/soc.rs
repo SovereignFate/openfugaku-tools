@@ -798,6 +798,9 @@ pub enum BlockDevice {
         /// DMA request lines wired to capture channels' transmit registers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         transmit_requests: Vec<CaptureTransmit>,
+        /// Memory-LCD panel peer fed by one channel's transmit register, when declared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel: Option<CapturePanel>,
         /// Declared basis.
         basis: String,
     },
@@ -1272,6 +1275,41 @@ pub struct CaptureTransmit {
     pub channel: u8,
     /// DMA request line.
     pub request: u8,
+}
+
+/// A memory-LCD panel peer fed by one capture channel's transmit register.
+///
+/// The declaration names the transmitted opcodes, the panel geometry and the
+/// link's bit period, and the channel whose transmit register receives the
+/// stream. Selection is a declared hardware input, not a guessed mux.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct CapturePanel {
+    /// Capture channel whose transmit register receives the panel word stream.
+    pub channel: u8,
+    /// Bit period of the panel link, in nanoseconds.
+    pub bit_period_ns: u64,
+    /// Whether the panel's selection input is asserted at reset.
+    pub selected_at_reset: bool,
+    /// Payload columns.
+    pub columns: u16,
+    /// Payload rows.
+    pub rows: u16,
+    /// Whether a set pixel bit reads white.
+    pub one_is_white: bool,
+    /// Initial state of every pixel bit.
+    pub initial_high: bool,
+    /// Opcodes whose low 16 bits are one panel payload word.
+    pub payload_opcodes: Vec<u16>,
+    /// Opcodes accepted as capture control words with no panel payload.
+    pub control_opcodes: Vec<u16>,
 }
 
 /// How an XP5 input pad reads.

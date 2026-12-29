@@ -2688,6 +2688,17 @@
               "const": "input_capture",
               "type": "string"
             },
+            "panel": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CapturePanel"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Memory-LCD panel peer fed by one channel's transmit register, when declared."
+            },
             "transmit_requests": {
               "description": "DMA request lines wired to capture channels' transmit registers.",
               "items": {
@@ -3222,6 +3233,83 @@
         "basis",
         "offset",
         "ticks"
+      ],
+      "type": "object"
+    },
+    "CapturePanel": {
+      "additionalProperties": false,
+      "description": "A memory-LCD panel peer fed by one capture channel's transmit register.\n\nThe declaration names the transmitted opcodes, the panel geometry and the\nlink's bit period, and the channel whose transmit register receives the\nstream. Selection is a declared hardware input, not a guessed mux.",
+      "properties": {
+        "bit_period_ns": {
+          "description": "Bit period of the panel link, in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channel": {
+          "description": "Capture channel whose transmit register receives the panel word stream.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "columns": {
+          "description": "Payload columns.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "control_opcodes": {
+          "description": "Opcodes accepted as capture control words with no panel payload.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "initial_high": {
+          "description": "Initial state of every pixel bit.",
+          "type": "boolean"
+        },
+        "one_is_white": {
+          "description": "Whether a set pixel bit reads white.",
+          "type": "boolean"
+        },
+        "payload_opcodes": {
+          "description": "Opcodes whose low 16 bits are one panel payload word.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "rows": {
+          "description": "Payload rows.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "selected_at_reset": {
+          "description": "Whether the panel's selection input is asserted at reset.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "bit_period_ns",
+        "selected_at_reset",
+        "columns",
+        "rows",
+        "one_is_white",
+        "initial_high",
+        "payload_opcodes",
+        "control_opcodes"
       ],
       "type": "object"
     },

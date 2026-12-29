@@ -652,12 +652,14 @@ fn block_register_layouts(
             BlockDevice::InputCapture {
                 channels,
                 transmit_requests,
+                panel,
                 ..
             } => {
                 if !block.base.is_multiple_of(0x1000)
                     || block.size != 0x1000
                     || !(1..=5).contains(channels)
                     || !transmit_requests.is_empty()
+                    || panel.is_some()
                 {
                     return Err(
                         "invalid X-Processor Pro input-capture bank or unsupported DMA wiring"

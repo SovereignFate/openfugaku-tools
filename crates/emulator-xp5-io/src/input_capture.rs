@@ -54,6 +54,7 @@ use fujimod_emulator_devices::{
     dma::{self, Direction},
 };
 use fujimod_emulator_ip::socionext::input_capture::Bank;
+use fujimod_emulator_parts_io::{memory_lcd, panel_word_stream};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -78,6 +79,77 @@ impl dma::Port for TransmitSink {
     fn transmit(&mut self, _now: u64, _bytes: u8, _value: u64) -> Result<(), String> {
         // Immediate acceptance with no downstream effect is a session assumption.
         Ok(())
+    }
+}
+
+/// Wiring of a memory-LCD panel peer fed by one capture channel's transmit
+/// register. The declaration names the transmitted opcodes, the panel geometry
+/// and the link's bit period, and the channel the stream arrives on. Selection
+/// is a declared hardware input, not a guessed mux.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelOptions {
+    /// Capture channel whose transmit register receives the panel word stream.
+    pub channel: u8,
+    /// Bit period of the panel link, in nanoseconds.
+    pub bit_period_ns: u64,
+    /// Whether the panel's selection input is asserted at reset.
+    pub selected_at_reset: bool,
+    /// Payload columns.
+    pub columns: u16,
+    /// Payload rows.
+    pub rows: u16,
+    /// Whether a set pixel bit reads white.
+    pub one_is_white: bool,
+    /// Initial state of every pixel bit.
+    pub initial_high: bool,
+    /// Opcodes whose low 16 bits are one panel payload word.
+    pub payload_opcodes: Vec<u16>,
+    /// Opcodes accepted as capture control words with no panel payload.
+    pub control_opcodes: Vec<u16>,
+}
+impl PanelOptions {
+    fn validate(&self, channels: u8) -> Result<(), String> {
+        if self.channel >= channels {
+            return Err("invalid input-capture panel wiring".into());
+        }
+        Ok(())
+    }
+    fn peer(&self) -> memory_lcd::Options {
+        memory_lcd::Options {
+            columns: self.columns,
+            rows: self.rows,
+            one_is_white: self.one_is_white,
+            initial_high: self.initial_high,
+        }
+    }
+    fn stream(&self) -> panel_word_stream::Options {
+        panel_word_stream::Options {
+            payload_opcodes: self.payload_opcodes.clone(),
+            control_opcodes: self.control_opcodes.clone(),
+        }
+    }
+}
+
+/// A capture channel's routed word stream and the memory LCD peer behind it.
+struct Panel {
+    options: PanelOptions,
+    stream: panel_word_stream::Shared,
+}
+impl Panel {
+    fn new(options: PanelOptions, channels: u8) -> Result<Self, String> {
+        options.validate(channels)?;
+        let stream = panel_word_stream::PanelStream::shared(
+            options.bit_period_ns,
+            options.peer(),
+            options.stream(),
+        )?;
+        // Selection is a declared hardware input; assert its declared reset level.
+        stream
+            .lock()
+            .map_err(|_| "input-capture panel poisoned")?
+            .select(0, options.selected_at_reset)?;
+        Ok(Self { options, stream })
     }
 }
 
@@ -346,12 +418,14 @@ struct Channel {
 pub struct InputCapture {
     bank: Bank,
     sequencer: Option<Channel>,
+    panel: Option<Panel>,
 }
 impl InputCapture {
     pub fn new(base: u64, channels: u8) -> Result<Self, String> {
         Ok(Self {
             bank: Bank::new(base, channels)?,
             sequencer: None,
+            panel: None,
         })
     }
     /// A bank whose `options.channel` runs the position-sensor sequencer on companion `core`.
@@ -378,16 +452,28 @@ impl InputCapture {
                 options,
                 engine,
             }),
+            panel: None,
         })
     }
-    /// The DMA transmit port of `channel`: the sequencer for its channel, otherwise a sink.
+    /// Route `options.channel`'s transmit register into a memory LCD panel peer.
+    pub fn with_panel(mut self, options: PanelOptions) -> Result<Self, String> {
+        self.panel = Some(Panel::new(options, self.bank.channels())?);
+        Ok(self)
+    }
+    /// The DMA transmit port of `channel`: the sequencer or panel peer for its
+    /// channel, otherwise an immediate-acceptance sink.
     pub fn transmit_port(&self, channel: u8) -> dma::SharedPort {
-        match &self.sequencer {
-            Some(s) if s.options.channel == channel => {
-                Arc::new(Mutex::new(SequencerPort(s.engine.clone())))
-            }
-            _ => Arc::new(Mutex::new(TransmitSink)),
+        if let Some(s) = &self.sequencer
+            && s.options.channel == channel
+        {
+            return Arc::new(Mutex::new(SequencerPort(s.engine.clone())));
         }
+        if let Some(p) = &self.panel
+            && p.options.channel == channel
+        {
+            return panel_word_stream::PanelStream::port(&p.stream);
+        }
+        Arc::new(Mutex::new(TransmitSink))
     }
     fn sequencer_offset(&self, address: u64) -> Option<u64> {
         let s = self.sequencer.as_ref()?;
@@ -395,63 +481,118 @@ impl InputCapture {
         (channel == s.options.channel).then_some(offset)
     }
     fn publish(&self, cx: &mut Cx<'_>) {
-        let Some(s) = &self.sequencer else { return };
-        let mut e = s.engine.lock().unwrap();
-        e.advance(cx.now());
-        let high = !e.state.ready.is_empty();
-        if high != e.state.irq_published {
-            e.state.irq_published = high;
-            if let Err(error) = s.interrupt.drive(cx, high) {
-                cx.fail(error);
+        if let Some(s) = &self.sequencer {
+            let mut e = s.engine.lock().unwrap();
+            e.advance(cx.now());
+            let high = !e.state.ready.is_empty();
+            if high != e.state.irq_published {
+                e.state.irq_published = high;
+                if let Err(error) = s.interrupt.drive(cx, high) {
+                    cx.fail(error);
+                }
             }
+        }
+        if let Some(p) = &self.panel
+            && let Err(error) = p.stream.lock().unwrap().advance(cx.now())
+        {
+            cx.fail(error);
         }
     }
 }
+/// Checkpointed device state: the sequencer's wiring and state and, when
+/// declared, the panel peer's wiring.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sequencer: Option<(SequencerOptions, SequencerState)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel: Option<PanelOptions>,
+}
+
 impl Device for InputCapture {
     fn checkpoint(&self) -> Result<Checkpoint, String> {
-        let checkpoint = match &self.sequencer {
-            None => Checkpoint::encode(self.name(), &())?,
+        let sequencer = match &self.sequencer {
+            None => None,
             Some(s) => {
                 let e = s
                     .engine
                     .lock()
                     .map_err(|_| "input-capture sequencer poisoned")?;
-                Checkpoint::encode(self.name(), &(&s.options, &e.state))?
+                Some((s.options.clone(), e.state.clone()))
             }
         };
-        Ok(checkpoint.with_children(vec![self.bank.checkpoint()?]))
+        let state = State {
+            sequencer,
+            panel: self.panel.as_ref().map(|p| p.options.clone()),
+        };
+        let mut children = vec![self.bank.checkpoint()?];
+        if let Some(p) = &self.panel {
+            children.push(
+                p.stream
+                    .lock()
+                    .map_err(|_| "input-capture panel poisoned")?
+                    .checkpoint()?,
+            );
+        }
+        Ok(Checkpoint::encode(self.name(), &state)?.with_children(children))
     }
     fn validate_checkpoint(&self, saved: &Checkpoint) -> Result<(), String> {
-        let [bank] = saved.children() else {
-            return Err("input-capture checkpoint requires one bank".into());
+        let (bank, panel) = match saved.children() {
+            [bank] => (bank, None),
+            [bank, panel] => (bank, Some(panel)),
+            _ => {
+                return Err(
+                    "input-capture checkpoint requires a bank and at most one panel".into(),
+                );
+            }
         };
         if !saved.blobs().is_empty() {
             return Err("input-capture checkpoint has unexpected blobs".into());
         }
         self.bank.validate_checkpoint(bank)?;
-        match &self.sequencer {
-            None => saved.decode(self.name()),
-            Some(s) => {
-                let (options, state): (SequencerOptions, SequencerState) =
-                    saved.decode(self.name())?;
-                if options != s.options {
+        let state: State = saved.decode(self.name())?;
+        match (&self.sequencer, &state.sequencer) {
+            (None, None) => {}
+            (Some(s), Some((options, seq_state))) => {
+                if options != &s.options {
                     return Err("input-capture sequencer wiring differs".into());
                 }
                 s.engine
                     .lock()
                     .map_err(|_| "input-capture sequencer poisoned")?
-                    .validate_state(&state)
+                    .validate_state(seq_state)?;
             }
+            _ => return Err("input-capture checkpoint wiring differs".into()),
+        }
+        match (&self.panel, &state.panel, panel) {
+            (None, None, None) => Ok(()),
+            (Some(p), Some(options), Some(panel)) => {
+                if options != &p.options {
+                    return Err("input-capture panel wiring differs".into());
+                }
+                p.stream
+                    .lock()
+                    .map_err(|_| "input-capture panel poisoned")?
+                    .validate_checkpoint(panel)
+            }
+            _ => Err("input-capture checkpoint wiring differs".into()),
         }
     }
     fn restore_checkpoint(&mut self, saved: &Checkpoint) -> Result<(), String> {
         self.validate_checkpoint(saved)?;
-        if let Some(s) = &self.sequencer {
-            let (_, state): (SequencerOptions, SequencerState) = saved.decode(self.name())?;
+        let state: State = saved.decode(self.name())?;
+        if let (Some(s), Some((_, seq_state))) = (&self.sequencer, state.sequencer) {
             s.engine
                 .lock()
                 .map_err(|_| "input-capture sequencer poisoned")?
-                .state = state;
+                .state = seq_state;
+        }
+        if let Some(p) = &self.panel {
+            p.stream
+                .lock()
+                .map_err(|_| "input-capture panel poisoned")?
+                .restore_checkpoint(&saved.children()[1])?;
         }
         self.bank.restore_checkpoint(&saved.children()[0])
     }
@@ -497,21 +638,33 @@ impl Device for InputCapture {
         self.publish(cx);
     }
     fn next_deadline(&self, _now: u64) -> Option<u64> {
-        self.sequencer
+        let sequencer = self
+            .sequencer
             .as_ref()
-            .and_then(|s| s.engine.lock().unwrap().next())
+            .and_then(|s| s.engine.lock().unwrap().next());
+        let panel = self
+            .panel
+            .as_ref()
+            .and_then(|p| p.stream.lock().unwrap().next_deadline());
+        match (sequencer, panel) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn pollable(&self, address: u64, size: u8) -> bool {
         self.bank.read_word(address, size).is_some() && self.sequencer_offset(address) != Some(0x10)
     }
     fn save(&self) -> serde_json::Value {
-        match &self.sequencer {
-            None => serde_json::json!({"control": self.bank.control()}),
-            Some(s) => {
-                let e = s.engine.lock().unwrap();
-                serde_json::json!({"options": s.options, "state": e.state, "control": self.bank.control()})
-            }
+        let mut state = serde_json::json!({"control": self.bank.control()});
+        if let Some(s) = &self.sequencer {
+            let e = s.engine.lock().unwrap();
+            state["options"] = serde_json::json!(s.options);
+            state["state"] = serde_json::json!(e.state);
         }
+        if let Some(p) = &self.panel {
+            state["panel"] = serde_json::json!(p.options);
+        }
+        state
     }
     /// The checkpoint state and, with a sequencer, the stage's present coil drive and commanded
     /// position (`stage`). The drive is the extended timer's state, so the checkpoint omits it.
@@ -529,22 +682,23 @@ impl Device for InputCapture {
             .and_then(|control| u32::try_from(control).ok())
             .ok_or("invalid input-capture state")?;
         self.bank.restore_control(control)?;
-        match &self.sequencer {
-            None => Ok(()),
-            Some(s) => {
-                if state["options"] != serde_json::json!(s.options) {
-                    return Err("input-capture sequencer wiring differs".into());
-                }
-                let saved: SequencerState =
-                    serde_json::from_value(state["state"].clone()).map_err(|e| e.to_string())?;
-                let mut e = s
-                    .engine
-                    .lock()
-                    .map_err(|_| "input-capture sequencer poisoned")?;
-                e.validate_state(&saved)?;
-                e.state = saved;
-                Ok(())
+        if let Some(s) = &self.sequencer {
+            if state["options"] != serde_json::json!(s.options) {
+                return Err("input-capture sequencer wiring differs".into());
             }
+            let saved: SequencerState =
+                serde_json::from_value(state["state"].clone()).map_err(|e| e.to_string())?;
+            let mut e = s
+                .engine
+                .lock()
+                .map_err(|_| "input-capture sequencer poisoned")?;
+            e.validate_state(&saved)?;
+            e.state = saved;
+        }
+        match &self.panel {
+            None => Ok(()),
+            Some(p) if state.get("panel") == Some(&serde_json::json!(p.options)) => Ok(()),
+            Some(_) => Err("input-capture panel wiring differs".into()),
         }
     }
 }
@@ -933,6 +1087,135 @@ mod tests {
                 .unwrap()
                 .transmit(0, 4, 1)
                 .is_ok()
+        );
+    }
+
+    fn panel_options() -> PanelOptions {
+        PanelOptions {
+            channel: 1,
+            bit_period_ns: 25,
+            selected_at_reset: true,
+            columns: 240,
+            rows: 320,
+            one_is_white: true,
+            initial_high: false,
+            payload_opcodes: vec![0x78c1, 0x78d1],
+            control_opcodes: vec![0x0000, 0x0004, 0x0007, 0x6006, 0x600e, 0x6081],
+        }
+    }
+
+    /// One DMA beat into the panel channel, then advance past its bit periods.
+    fn beat(capture: &mut InputCapture, host: &mut RecordingHost, now: &mut u64, value: u32) {
+        let port = capture.transmit_port(1);
+        assert_eq!(
+            port.lock().unwrap().request(Direction::Transmit, false),
+            Some(0)
+        );
+        port.lock()
+            .unwrap()
+            .transmit(*now, 4, u64::from(value))
+            .unwrap();
+        *now += 25 * 16;
+        host.now = *now;
+        capture.advance(&mut Cx::new(host, 4, 0, 0));
+    }
+
+    #[test]
+    fn panel_channel_routes_transmit_words_into_the_memory_lcd() {
+        let mut host = RecordingHost::default();
+        let mut capture = InputCapture::new(BASE, 5)
+            .unwrap()
+            .with_panel(panel_options())
+            .unwrap();
+        assert_eq!(capture.next_deadline(0), None);
+        // A channel with neither a sequencer nor a panel keeps the documented sink.
+        assert!(
+            capture
+                .transmit_port(2)
+                .lock()
+                .unwrap()
+                .transmit(0, 4, 0x1234_0000)
+                .is_ok()
+        );
+        let mut now = 0u64;
+        for opcode in [0x6081u32, 0x0000, 0x6006, 0x0004] {
+            beat(&mut capture, &mut host, &mut now, opcode << 16);
+        }
+        let word = u32::from(0x8000 | (1u16.reverse_bits() >> 7));
+        for _ in 0..16 {
+            beat(&mut capture, &mut host, &mut now, 0x78c1_0000 | word);
+        }
+        beat(&mut capture, &mut host, &mut now, 0x0007 << 16);
+        beat(&mut capture, &mut host, &mut now, 0x78d1_0000);
+        {
+            let stream = capture.panel.as_ref().unwrap().stream.lock().unwrap();
+            assert_eq!(stream.peer().row_writes(), 1);
+            assert_eq!(stream.peer().updates(), 1);
+            let raster = stream.peer().raster();
+            for column in 0..240usize {
+                assert_eq!(
+                    raster[column],
+                    if word & (0x8000 >> (column % 16)) != 0 {
+                        255
+                    } else {
+                        0
+                    },
+                    "column {column}"
+                );
+            }
+        }
+        // An undeclared opcode refuses without changing the peer.
+        let before = capture.checkpoint().unwrap();
+        assert!(
+            capture
+                .transmit_port(1)
+                .lock()
+                .unwrap()
+                .transmit(now, 4, 0x1234_0000)
+                .is_err()
+        );
+        assert_eq!(capture.checkpoint().unwrap(), before);
+    }
+
+    #[test]
+    fn panel_checkpoint_round_trips_and_requires_the_same_wiring() {
+        let mut host = RecordingHost::default();
+        let mut capture = InputCapture::new(BASE, 5)
+            .unwrap()
+            .with_panel(panel_options())
+            .unwrap();
+        let mut now = 0u64;
+        for opcode in [0x6081u32, 0x0000, 0x6006, 0x0004] {
+            beat(&mut capture, &mut host, &mut now, opcode << 16);
+        }
+        // Leave one payload word in flight.
+        capture
+            .transmit_port(1)
+            .lock()
+            .unwrap()
+            .transmit(now, 4, 0x78c1_0000 | u64::from(0x8000 | (1u16.reverse_bits() >> 7)))
+            .unwrap();
+        let saved = capture.checkpoint().unwrap();
+        let mut fresh = InputCapture::new(BASE, 5)
+            .unwrap()
+            .with_panel(panel_options())
+            .unwrap();
+        fresh.restore_checkpoint(&saved).unwrap();
+        assert_eq!(fresh.checkpoint().unwrap(), saved);
+        assert_eq!(fresh.next_deadline(now), Some(now + 25 * 16));
+        let other = InputCapture::new(BASE, 5)
+            .unwrap()
+            .with_panel(PanelOptions {
+                channel: 0,
+                ..panel_options()
+            })
+            .unwrap();
+        assert!(other.validate_checkpoint(&saved).is_err());
+        assert!(
+            InputCapture::new(BASE, 5)
+                .unwrap()
+                .validate_checkpoint(&saved)
+                .is_err()
         );
     }
 }

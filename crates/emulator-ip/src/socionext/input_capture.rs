@@ -42,6 +42,11 @@ impl Bank {
         self.control
     }
 
+    /// Number of 0x20-byte channels in this bank.
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
     fn validate_control(control: u32) -> Result<(), String> {
         if control & !CONTROL_BITS != 0 {
             return Err("input-capture control has bits above 7".into());

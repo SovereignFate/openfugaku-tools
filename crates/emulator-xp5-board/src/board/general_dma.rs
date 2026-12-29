@@ -81,6 +81,9 @@ struct InputCaptureWiring {
     /// The channel that runs the companion's position-sensor word stream.
     #[serde(default)]
     sequencer: Option<fujimod_emulator_xp5_io::input_capture::SequencerOptions>,
+    /// A memory-LCD panel peer fed by one channel's transmit register.
+    #[serde(default)]
+    panel: Option<fujimod_emulator_xp5_io::input_capture::PanelOptions>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,7 +229,7 @@ pub fn register_all(
         }
         let wiring: InputCaptureWiring = options(w)?;
         let channels = wiring.channels;
-        let capture = match wiring.sequencer {
+        let mut capture = match wiring.sequencer {
             Some(sequencer) => {
                 let core = companion.ok_or("input-capture sequencer requires the companion")?;
                 if !wiring
@@ -240,6 +243,12 @@ pub fn register_all(
             }
             None => InputCapture::new(w.base, channels)?,
         };
+        if let Some(panel) = wiring.panel {
+            if !wiring.dma_transmit.iter().any(|t| t.channel == panel.channel) {
+                return Err("input-capture panel channel needs a DMA transmit wire".into());
+            }
+            capture = capture.with_panel(panel)?;
+        }
         for transmit in wiring.dma_transmit {
             if transmit.channel >= channels || transmit.request >= 63 {
                 return Err("invalid input-capture DMA request wiring".into());
