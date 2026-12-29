@@ -296,5 +296,61 @@ mod tests {
             Checkpoint::encode("memory-lcd-link", &(10u64, State::default())).unwrap();
         assert!(link.restore_checkpoint(&missing_peer).is_err());
         assert_eq!(link.checkpoint().unwrap(), before);
+        let invalid_peer = link
+            .peer()
+            .checkpoint()
+            .unwrap()
+            .with_blobs(vec![vec![0u8].into()]);
+        let invalid_child = Checkpoint::encode("memory-lcd-link", &(10u64, State::default()))
+            .unwrap()
+            .with_children(vec![invalid_peer]);
+        assert!(link.restore_checkpoint(&invalid_child).is_err());
+        assert_eq!(link.checkpoint().unwrap(), before);
+    }
+
+    #[test]
+    fn full_raster_is_delivered_through_individual_word_deadlines() {
+        let mut link = Link::new(
+            25,
+            PeerOptions {
+                columns: 240,
+                rows: 320,
+                one_is_white: true,
+                initial_high: false,
+            },
+        )
+        .unwrap();
+        link.select(0, true).unwrap();
+        let mut now = 0;
+        for row in (1u16..=320).rev() {
+            let words = std::iter::once(0x8000 | (row.reverse_bits() >> 7))
+                .chain(std::iter::repeat_n(row, 15));
+            for word in words {
+                link.transmit(now, word).unwrap();
+                now += 400;
+                assert_eq!(link.next_deadline(), Some(now));
+                assert!(!link.advance(now - 1).unwrap());
+                assert!(link.advance(now).unwrap());
+            }
+        }
+        link.transmit(now, 0).unwrap();
+        link.advance(now + 400).unwrap();
+        link.select(now + 400, false).unwrap();
+        assert!(!link.ready());
+        assert_eq!(link.next_deadline(), None);
+        let raster = link.peer().raster();
+        for row in 1u16..=320 {
+            for column in 0..240 {
+                assert_eq!(
+                    raster[usize::from(row - 1) * 240 + column],
+                    if row & (0x8000 >> (column % 16)) != 0 {
+                        255
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+        assert_eq!(link.peer().checkpoint().unwrap().blobs()[0].len(), 9600);
     }
 }
