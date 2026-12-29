@@ -72,6 +72,7 @@ pub struct DynarmicCallbacks {
     pub inline_read32: *mut DynarmicDirectRead,
     pub batch_instruction: extern "C" fn(u32) -> u32,
     pub thumb_batch_instruction: unsafe extern "C" fn(*mut c_void, u32) -> ThumbBatchInstruction,
+    pub a32_thumb_batch_instruction: extern "C" fn(u32) -> u64,
     pub is_counted_loop: extern "C" fn(u32, u32, u32, u32) -> bool,
     pub guard_transfer: unsafe extern "C" fn(*mut c_void, u32, u32) -> bool,
     pub guard_thumb_transfer: unsafe extern "C" fn(*mut c_void, u32, u32),

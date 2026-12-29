@@ -121,6 +121,18 @@ fn ram_window_end(model: Model, address: u64, physical: u64, bytes: usize) -> Re
     Ok(end)
 }
 
+/// Compiled code and translation tables are found again by the host word
+/// that holds them, so a guest word has to be one host word.
+fn word_aligned(backing: NonNull<u8>) -> Result<(), String> {
+    if backing.addr().get().is_multiple_of(4) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Dynarmic requires a RAM backing aligned to 4 bytes, not {backing:p}"
+        ))
+    }
+}
+
 /// Whether the JIT's coprocessor model has no answer for this ARM-encoded
 /// coprocessor instruction: CDP, LDC and STC, the unconditional forms, any
 /// coprocessor but CP15, and the 64-bit CP15 transfers Unicorn's Cortex-A7
@@ -2181,7 +2193,11 @@ impl CoreShared {
         for (descriptor, _) in checked.descriptors.into_iter().flatten() {
             self.watch_code_backing(descriptor.cast());
         }
-        let write_allowed = !self.thumb_observe_stores.get()
+        // A code watch covers a host page: it finds this slot, and the slot
+        // finds its watched words, only when the guest page is one host
+        // page. Stores to any other backing stay on the checked path.
+        let write_allowed = backing_page.addr().is_multiple_of(4096)
+            && !self.thumb_observe_stores.get()
             && (access == Access::Write
                 || !self.has_observed_backings.get()
                 || backing_page.addr() == self.last_marked_page.get())
@@ -3030,6 +3046,9 @@ impl CoreShared {
                         if single_access
                             && let Some(shared_id) = prepared.shared_id
                             && let Some(clock) = self.guest_clock.get()
+                            // An IRQ or a stop needs finish_inline_mmio, which
+                            // decodes ARM words. Replay Thumb before dispatch.
+                            && unsafe { ffi::dynarmic_get_cpsr(self.inst.get()) } & 0x20 == 0
                         {
                             let used = elapsed.or_else(|| {
                                 let rem = unsafe {
@@ -3558,6 +3577,12 @@ impl Core {
             },
             batch_instruction,
             thumb_batch_instruction: Self::thumb_batch_instruction,
+            // Translated Thumb blocks are a Cortex-A7's; other cores step.
+            a32_thumb_batch_instruction: if model == Model::CortexA7 {
+                athumb::batch_instruction
+            } else {
+                athumb::step_instruction
+            },
             is_counted_loop: loops::is_counted_loop,
             guard_transfer: Self::guard_transfer,
             guard_thumb_transfer: Self::guard_thumb_transfer,
@@ -5197,6 +5222,7 @@ impl Cpu for Core {
     ) -> Result<(), String> {
         let canonical_base = physical;
         ram_window_end(self.model, address, canonical_base, bytes)?;
+        word_aligned(backing)?;
         // The same backing mapped again in the same place changes nothing.
         if let Some(&Mapping::Backing {
             bytes: mapped,
@@ -5235,6 +5261,7 @@ impl Cpu for Core {
             return Err("physical replacement requires a stopped Dynarmic processor".into());
         }
         let end = ram_window_end(self.model, address, physical, bytes)?;
+        word_aligned(backing)?;
         let owned = self.owned.borrow();
         let mut maps = self.shared.mappings.borrow_mut();
         let mut previous = Vec::new();
@@ -5631,8 +5658,29 @@ impl Cpu for Core {
                 if self.shared.stopped.get() {
                     break ffi::DynarmicExitReason::Stopped;
                 }
-                if let Some(address) = self.shared.replay_memory.take() {
-                    let state = unsafe { ffi::dynarmic_replay_state(self.inst) };
+                // Fetching the word and undoing base writeback cannot change
+                // CPSR. Use one snapshot for Thumb and byte order, taken
+                // after read accounting and discarded before the next batch.
+                let memory = self
+                    .shared
+                    .replay_memory
+                    .take()
+                    .map(|address| (address, unsafe { ffi::dynarmic_replay_state(self.inst) }));
+                if memory
+                    .as_ref()
+                    .is_some_and(|(_, state)| state.cpsr & 0x20 != 0)
+                {
+                    // A Thumb access the block could not serve. Its
+                    // translation makes the access before it changes a
+                    // register, and a refused multiple transfer has changed
+                    // none; the step runs the whole instruction. The ARM
+                    // decoding below does not apply to it.
+                    self.shared.replay_mmio.set(None);
+                    if let Some((base, value)) = self.shared.replay_base.take() {
+                        unsafe { ffi::dynarmic_set_reg(self.inst, base, value) };
+                    }
+                    replay = true;
+                } else if let Some((address, state)) = memory {
                     let prepared = self.shared.replay_mmio.take();
                     let pc = state.pc;
                     let instruction = self
@@ -5723,9 +5771,10 @@ impl Cpu for Core {
             }
             let cpsr = unsafe { ffi::dynarmic_get_cpsr(self.inst) };
             let thumb = cpsr & 0x20 != 0;
-            // Native batches run ARM state only: a Thumb block would exit
-            // before its first instruction. Step the next one too.
-            replay = thumb;
+            // Only a Cortex-A7 translates Thumb blocks. On another core a
+            // Thumb block would exit before its first instruction: step the
+            // next one too.
+            replay = thumb && self.model != Model::CortexA7;
             let fetch = |address: u32| {
                 let fetched = if allow_batch {
                     self.shared.fetch_with_cached_page(address)
@@ -5753,6 +5802,7 @@ impl Cpu for Core {
                         Err(status) => {
                             armv7a::abort::enter_reported(self, second, status, Access::Fetch)?;
                             self.end_reservation_at_exception()?;
+                            self.count_abort_entry(Access::Fetch);
                             self.shared.notify_exception(arm::Exception::PrefetchAbort);
                             return Ok(Exit::Stopped);
                         }
@@ -5907,7 +5957,12 @@ impl Cpu for Core {
                     _ => unreachable!(),
                 }
             }
+            // The checks below read an ARM word. A Thumb instruction the
+            // board owns left through `thumb_operation` with its ARM
+            // encoding; any other pair of halfwords only looks like one
+            // (AND r3, r3, #0x20 reads as a conditional WFI).
             if !plain
+                && !thumb
                 && self.shared.parallel_ram.get()
                 && self.shared.rprofile.is_none()
                 && (word & 0x0f00_0f10 == 0x0e00_0f10)
@@ -5975,6 +6030,7 @@ impl Cpu for Core {
                 }
             }
             if !plain
+                && !thumb
                 && (self.board_owns_instructions.get() || self.shared.parallel_ram.get())
                 && self.shared.rprofile.is_none()
                 && ((armv7a::framework_instruction(word)
@@ -11465,6 +11521,93 @@ mod tests {
     }
 
     #[test]
+    fn a_thumb_loop_runs_in_translated_blocks() {
+        let cpu = thumb_core(&[
+            0x2000, // movs r0, #0
+            0xf240, 0x31e8, // movw r1, #1000
+            0x6813, // 0x100e again: ldr r3, [r2]
+            0x181b, // adds r3, r3, r0
+            0x6013, // str r3, [r2]
+            0x3001, // adds r0, #1
+            0x4288, // cmp r0, r1
+            0xd1f9, // bne again
+            0xe7fe, // b .
+        ]);
+        // Two ARM instructions, two before the loop and its 1000 passes.
+        let (steps, native) = thumb_steps(&cpu, 4 + 6000);
+        assert_eq!((cpu.reg(0), cpu.reg(15)), (1000, 0x101a));
+        assert_eq!(cpu.instruction_progress(), Some(6004));
+        // One native run does it all: nothing is stepped, and the last
+        // block ends the run with its budget.
+        assert_eq!((steps, native), (0, 1));
+    }
+
+    #[test]
+    fn a_thumb_block_steps_only_what_the_step_path_owns() {
+        let cpu = thumb_core(&[
+            0xb407, // push {r0, r1, r2}
+            0x3101, // adds r1, #1
+            0xf3ef, 0x8300, // mrs r3, cpsr: the step path
+            0x3101, // adds r1, #1
+            0x6834, // ldr r4, [r6]: a device, replayed in a step
+            0x3101, // adds r1, #1
+            0xbf18, // it ne
+            0x6095, // strne r5, [r2, #8]
+            0xbc07, // pop {r0, r1, r2}
+            0xe9d2, 0x7800, // ldrd r7, r8, [r2]: the step path
+            0x3101, // adds r1, #1
+            0xe7fe, // b .
+        ]);
+        let (steps, _) = thumb_steps(&cpu, 2 + 11);
+        assert_eq!(cpu.reg(15), 0x1022);
+        assert_eq!((cpu.reg(1), cpu.reg(4)), (1, 0x1234));
+        // The three, and the last instruction of the budget.
+        assert_eq!(steps, 4);
+        // Both multiple transfers were preflighted: the store by the guard
+        // callback, the load from mapped RAM by the guard's inline check.
+        assert_eq!(cpu.shared.guarded_transfer_calls.get(), 1);
+    }
+
+    #[test]
+    fn an_instruction_the_translator_refuses_takes_the_step_path() {
+        let cpu = thumb_core(&[
+            0x3101, // adds r1, #1
+            0x3101, // adds r1, #1
+            0xf04f, 0x0f07, // mov.w pc, #7: unpredictable, a block cannot hold it
+            0x3101, // adds r1, #1
+            0xe7fe, // b .
+        ]);
+        cpu.set_loop_window(true).unwrap();
+        let error = cpu
+            .run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(2 + 5),
+            })
+            .unwrap_err();
+        // The block ended before the word with both additions retired, and
+        // the step path refused it there.
+        assert_eq!(
+            error.to_string(),
+            "unpredictable Thumb instruction 0xf04f0f07 at 0x0000100c"
+        );
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (2, 0x100c));
+        assert_eq!(cpu.shared.thumb_steps.get(), 1);
+    }
+
+    #[test]
+    fn a_budget_inside_a_thumb_block_steps_its_tail() {
+        let cpu = thumb_core(&[0x3101; 16]); // adds r1, #1
+        // The 16 additions are one block, which does not fit after the two
+        // ARM instructions: the run steps the five that do.
+        let (steps, native) = thumb_steps(&cpu, 2 + 5);
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (5, 0x1012));
+        assert_eq!((steps, native), (5, 1));
+        assert_eq!(cpu.instruction_progress(), Some(7));
+    }
+
+    #[test]
     fn a_thumb_budget_steps_and_resumes_inside_an_it_block() {
         let cpu = thumb_core(&[
             0xbf1f, // itttt ne (Z is clear)
@@ -11513,6 +11656,33 @@ mod tests {
         assert_eq!(cpu.shared.single_block_tails.get(), 0);
         assert_eq!(cpu.instruction_progress(), Some(4));
         assert_eq!((cpu.reg(1), cpu.reg(15)), (1000, 0x100e));
+    }
+
+    #[test]
+    fn a_watched_thumb_entry_ends_the_block_before_it() {
+        let mut entries = Entries {
+            cpu: std::ptr::null(),
+            seen: vec![],
+            stop_at: None,
+        };
+        let cpu = thumb_core(&[0x3101, 0x3101, 0x3101, 0x3101, 0x3101, 0xe7fe]);
+        entries.cpu = &cpu;
+        unsafe {
+            cpu.install_hook(Hook::Instruction {
+                callback: record_entry,
+                data: (&raw mut entries).cast(),
+                range: HookRange::Inclusive {
+                    begin: 0x100c,
+                    end: 0x100c,
+                },
+            })
+        }
+        .unwrap();
+        let (steps, _) = thumb_steps(&cpu, 2 + 5);
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (5, 0x1012));
+        // Only the watched addition was stepped, between two blocks.
+        assert_eq!(steps, 1);
+        assert_eq!(entries.seen, [0x100c]);
     }
 
     #[test]
@@ -11776,6 +11946,46 @@ mod tests {
         cpu.write_register(arm::CORE[2], &0u32.to_le_bytes())
             .unwrap();
         (cpu, calls)
+    }
+
+    #[test]
+    fn a_thumb_device_access_replays_before_an_arm_only_inline_completion() {
+        unsafe fn read(_: u64, _: u32, _: *mut c_void) -> u64 {
+            0x5678
+        }
+        unsafe fn write(_: u64, _: u32, _: u64, _: *mut c_void) {
+            unreachable!()
+        }
+        let cpu = thumb_core(&[0x6834, 0x3101, 0xe7fe]); // ldr r4, [r6]; adds r1, #1; b .
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        cpu.install_mmio(
+            0x4000,
+            0x1000,
+            Mmio {
+                read,
+                write,
+                data: std::ptr::null_mut(),
+            },
+            None,
+            Some(Arc::new(WindowTestMmio {
+                pins: Arc::new(InterruptPins::default()),
+                raise_irq: false,
+                request_stop: true,
+                fail: false,
+                calls: calls.clone(),
+            })),
+        )
+        .unwrap();
+        cpu.set_reg(6, 0x4000);
+        cpu.set_guest_clock(Clock {
+            now: 0,
+            phase: 0,
+            ratio: timeline::Ratio::new(1, 1).unwrap(),
+        })
+        .unwrap();
+        thumb_steps(&cpu, 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!((cpu.reg(4), cpu.reg(1), cpu.reg(15)), (0x5678, 1, 0x100c));
     }
 
     #[test]

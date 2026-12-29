@@ -5,6 +5,8 @@
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/frontend/A32/a32_ir_emitter.h"
 #include "dynarmic/frontend/A32/a32_types.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include <memory>
@@ -308,6 +310,7 @@ public:
     static void ExecuteFpexc(std::uint64_t ctx, std::uint64_t word, std::uint64_t val);
 
     bool PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) override;
+    bool PreA32ThumbCodeReadHook(VAddr pc, IREmitter& ir, bool entry);
 
     std::uint8_t* ram_read_ptr(VAddr vaddr, size_t size) const;
     std::uint8_t* ram_write_ptr(VAddr vaddr, size_t size) const;
@@ -468,6 +471,7 @@ private:
     std::optional<PrefetchedCode> prefetched_code;
     bool compiled_multiple_transfer = false;
     bool compiled_thumb_access = false;
+    bool compiled_a32_thumb_tail = false;
     DynarmicCallbacks callbacks;
     DynarmicInstance* instance;
     std::uint64_t remaining_ticks = 0;
@@ -937,11 +941,20 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         ++instance->block_translations;
         compiled_multiple_transfer = false;
     }
+    // A block ends at the top of the address space: one that ran on to
+    // address zero would cover an empty range, which no code change and no
+    // new watch could find again.
+    if (!entry && pc < start.PC()) {
+        ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+        return false;
+    }
+    if (thumb) return PreA32ThumbCodeReadHook(pc, ir, entry);
     // The descriptor, not the instance, says how this block is cut: it is
     // what the block is cached and linked under.
     const bool single = ((ir.block.Location().Value() >> 35) & single_blocks_context) != 0;
-    const auto word = thumb ? std::nullopt : ReadCheckedCode(pc);
-    if (word && instance->loop_acceleration && !single) {
+    const auto word = ReadCheckedCode(pc);
+    // The matched loops cover a fixed number of words from their entry.
+    if (word && instance->loop_acceleration && !single && pc < 0xffffff00u) {
         if (auto counted_shift = MatchCountedShift(pc, *word)) {
             if (!entry) {
                 // Give the loop its own entry even when ordinary execution
@@ -1153,6 +1166,101 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     ir.CallSupervisor(ir.Imm32(exit_before_instruction));
     ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::ReturnToDispatch{}});
     return false;
+}
+
+// Whether the translator refuses `instruction` (halfwords in memory order)
+// at `location`: an undefined or unpredictable encoding, or a hint it hands
+// to the embedder. It raises those with the PC and ITSTATE already past the
+// instruction, which a block cannot take back; a step can.
+//
+// The trial runs with the translator's default options, not the configured
+// ones. Today they differ in the architecture version only, which selects
+// how ARM-state writes to the PC are emitted and never whether an
+// exception is raised; a fork that decodes by version needs the trial to
+// take the configured options. Each trial also allocates a block's
+// instruction pool, at translation time only.
+static bool TranslatorRaises(LocationDescriptor location, std::uint32_t instruction) {
+    Dynarmic::IR::Block scratch{location};
+    Dynarmic::A32::TranslateSingleInstruction(scratch, location, instruction);
+    return std::any_of(scratch.begin(), scratch.end(), [](const auto& inst) {
+        return inst.GetOpcode() == Dynarmic::IR::Opcode::A32ExceptionRaised;
+    });
+}
+
+// Thumb on an ARMv7-A core. A block holds plain instructions and:
+// - at its entry, one single access or one guarded multiple transfer;
+// - after it, at most one single access, which is the block's last
+//   instruction: the emitters know one prefix length per Thumb block, and an
+//   access that replays retires exactly the instructions before it.
+// Everything else exits before the instruction, to the step path.
+bool UserCallbacksImpl::PreA32ThumbCodeReadHook(VAddr pc, IREmitter& ir, bool entry) {
+    const LocationDescriptor start{ir.block.Location()};
+    const auto end_block = [&] {
+        if (entry) {
+            ir.BranchWritePC(ir.Imm32(pc));
+            ir.CallSupervisor(ir.Imm32(exit_before_instruction));
+            ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::ReturnToDispatch{}});
+        } else {
+            ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+        }
+        return false;
+    };
+    if (entry) compiled_a32_thumb_tail = false;
+    if (compiled_a32_thumb_tail || pc - start.PC() >= max_thumb_block_instructions * 2) return end_block();
+    if (!instance->watched_pcs.empty()
+        && std::binary_search(instance->watched_pcs.begin(), instance->watched_pcs.end(),
+            static_cast<std::uint32_t>(pc))) {
+        return end_block();
+    }
+    const VAddr aligned = pc & ~3u;
+    const auto word = ReadCheckedCode(aligned);
+    if (!word) return end_block();
+    const auto first = static_cast<uint16_t>(*word >> ((pc & 2) * 8));
+    const bool wide = first >= 0xe800;
+    // The second halfword of a wide instruction at an odd halfword is in the
+    // next word, which may be on another page. The step path takes its abort.
+    const auto next_word = wide && (pc & 2) ? ReadCheckedCode(aligned + 4) : std::nullopt;
+    uint32_t instruction = first;
+    if (wide) {
+        // No block holds an instruction whose halfwords are on both sides
+        // of the top of the address space.
+        if ((pc & 2) && (!next_word || aligned + 4 < aligned)) return end_block();
+        instruction |= ((pc & 2) ? *next_word & 0xffff : *word >> 16) << 16;
+    }
+    const std::uint64_t classified = callbacks.a32_thumb_batch_instruction(instruction);
+    const auto kind = static_cast<std::uint32_t>(classified & 0xff);
+    // The translator predicates an instruction on the whole ITSTATE byte:
+    // any nonzero value carries a condition, also one no IT instruction
+    // produces (an exception return can load it).
+    const auto itstate = ir.current_location.IT().Value();
+    const bool conditional = start.IT().Value() != 0 || itstate != 0;
+    // A condition without a mask, and the conditions 0b111x, have no
+    // well-formed IT block around them: the step path runs those.
+    if (itstate != 0 && ((itstate & 15) == 0 || (itstate >> 5) == 7)) return end_block();
+    if (kind != 0 && TranslatorRaises(ir.current_location, instruction)) return end_block();
+    if (kind == 2) {
+        if (!entry) {
+            // A block that starts inside an IT block may be skipped as a
+            // whole, and its prefix length then means nothing.
+            if (compiled_multiple_transfer || conditional) return end_block();
+            ir.block.SetThumbAccessPrefix(ir.block.CycleCount());
+            compiled_a32_thumb_tail = true;
+        }
+    } else if (kind == 3) {
+        // Preflighted where the block starts, and never predicated: the
+        // guard runs before the condition is known.
+        if (!entry || conditional) return end_block();
+        const auto transfer = static_cast<std::uint32_t>(classified >> 32);
+        ir.CallHostFunction(&UserCallbacksImpl::GuardTransfer,
+            ir.Imm64(reinterpret_cast<uintptr_t>(this)), ir.Imm64(transfer),
+            ir.ZeroExtendWordToLong(ir.GetRegister(static_cast<Reg>((transfer >> 16) & 15))));
+        compiled_multiple_transfer = true;
+    } else if (kind != 1) {
+        return end_block();
+    }
+    // Translation, the classification and the code watch see the same bytes.
+    prefetched_code = PrefetchedCode{aligned, *word, next_word};
+    return true;
 }
 
 std::optional<std::uint32_t> UserCallbacksImpl::MemoryReadCode(VAddr address) {

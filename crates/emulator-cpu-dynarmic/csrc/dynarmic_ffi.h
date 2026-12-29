@@ -43,6 +43,9 @@ typedef struct DynarmicCallbacks {
     void* inline_read32;
     uint32_t (*batch_instruction)(uint32_t);
     ThumbBatchInstruction (*thumb_batch_instruction)(void*, uint32_t);
+    /* Thumb on an ARMv7-A core: 0 step, 1 plain, 2 single access, 3 multiple
+       transfer with its ARM encoding in the high half. */
+    uint64_t (*a32_thumb_batch_instruction)(uint32_t);
     bool (*is_counted_loop)(uint32_t, uint32_t, uint32_t, uint32_t);
     bool (*guard_transfer)(void*, uint32_t, uint32_t);
     void (*guard_thumb_transfer)(void*, uint32_t, uint32_t);
