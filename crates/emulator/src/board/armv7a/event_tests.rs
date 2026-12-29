@@ -38,7 +38,7 @@ const HANDLER: [u32; 4] = [0xe286_6001, ACKNOWLEDGE, END, 0xe25e_f004];
 /// GICD_SGIR value: SGI 1 to the writing core.
 const SGI_TO_SELF: u32 = 0x0200_0001;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) enum Drive {
     Pulse,
     Level(bool),
@@ -74,7 +74,20 @@ impl Device for Line {
         json!(self.0.len())
     }
     fn checkpoint(&self) -> Result<fujimod_emulator_devices::checkpoint::Checkpoint, String> {
-        fujimod_emulator_devices::checkpoint::Checkpoint::encode("line", &self.0.len())
+        fujimod_emulator_devices::checkpoint::Checkpoint::encode("line", &self.0)
+    }
+    fn validate_checkpoint(
+        &self,
+        saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
+    ) -> Result<(), String> {
+        saved.decode::<Vec<(u64, Drive)>>("line").map(drop)
+    }
+    fn restore_checkpoint(
+        &mut self,
+        saved: &fujimod_emulator_devices::checkpoint::Checkpoint,
+    ) -> Result<(), String> {
+        self.0 = saved.decode("line")?;
+        Ok(())
     }
 }
 
@@ -141,6 +154,13 @@ pub(super) fn board_in(
     line: &[(u64, Drive)],
     layout: &Layout,
 ) -> Board {
+    let mut bus = Bus::new(Mode::Strict);
+    bus.register(0x20000, 4, Box::new(Line(line.to_vec())))
+        .unwrap();
+    board_with_bus(engine, programs, layout, bus)
+}
+
+fn board_with_bus(engine: &str, programs: &[Program], layout: &Layout, bus: Bus) -> Board {
     let cores = programs.len();
     let processors: Vec<_> = programs
         .iter()
@@ -185,9 +205,6 @@ pub(super) fn board_in(
         write(core, CPU_INTERFACE, 1);
         write(core, CPU_INTERFACE + 4, 0xff);
     }
-    let mut bus = Bus::new(Mode::Strict);
-    bus.register(0x20000, 4, Box::new(Line(line.to_vec())))
-        .unwrap();
     let mut board = graph
         .build(
             factory::Options::new(RunEngine::Unicorn).with_translation_cache_size_bytes(1 << 20),
@@ -237,6 +254,30 @@ pub(super) fn run_to(board: &mut Board, total: u64, step: u64) {
         if board.instruction_counts().iter().sum::<u64>() == before {
             return;
         }
+    }
+}
+
+#[test]
+fn a_write_watch_after_plain_slices_observes_every_store() {
+    for engine in engines() {
+        let run = |polls| {
+            // No device reads here. Disabling polls forces the ordinary
+            // setup without changing any instructions this program runs.
+            let programs = [0, 1].map(|r1| Program {
+                cpsr: IRQS_ON,
+                r1,
+                words: &[COUNT, 0xe582_3000, 0xeaff_fffc], // str r3, [r2]
+            });
+            let mut b = board(engine, &programs, &[]);
+            b.set_poll_loops(polls).unwrap();
+            run_to(&mut b, 231, u64::MAX);
+            b.watch_writes(&[(DATA, 4)]).unwrap();
+            run_to(&mut b, 700, u64::MAX);
+            let notes = b.take_write_notes();
+            assert!(!notes.0.is_empty());
+            (everything(&b), notes, b.loop_statistics().unwrap())
+        };
+        assert_eq!(run(true), run(false), "{engine}");
     }
 }
 
@@ -380,6 +421,34 @@ fn a_wfe_suspends_only_once_a_masked_interrupt_is_no_longer_pending() {
             in_wfe: true,
         },
     );
+}
+
+#[test]
+fn exact_dispatch_matches_generic_dispatch_with_a_sleeping_peer() {
+    for engine in engines() {
+        let run = |specialized| {
+            let code = [WFI, COUNT].map(|first| [first, COUNT, 0xeaff_fffd]);
+            let programs = code.each_ref().map(|words| Program {
+                cpsr: IRQS_ON,
+                r1: 0,
+                words,
+            });
+            let mut b = board(engine, &programs, &[(401, Drive::Pulse)]);
+            b.set_register_loop_holds(false);
+            let mut trace = Vec::new();
+            for tick in [120, 400, 402, 611, 1200] {
+                if specialized {
+                    b.execute_turns::<true>(Some(tick), None, None, QUANTUM)
+                } else {
+                    b.execute_turns::<false>(Some(tick), None, None, QUANTUM)
+                }
+                .unwrap();
+                trace.push(everything(&b));
+            }
+            trace
+        };
+        assert_eq!(run(true), run(false), "{engine}");
+    }
 }
 
 /// The device interrupts core 0, which counts in memory and sends core 1 an
@@ -737,5 +806,202 @@ fn a_peer_runs_before_the_fetch_fault_after_a_last_exclusive() {
     }
     for (engine, state) in results {
         assert_eq!(state, reference, "{engine} against unicorn");
+    }
+}
+
+#[cfg(all(
+    feature = "dynarmic",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[test]
+fn a_peer_runs_before_the_first_flash_read_after_a_last_exclusive() {
+    use fujimod_emulator_devices::capability::ExecuteInPlace;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct Flash(Arc<AtomicU64>);
+    impl ExecuteInPlace for Flash {
+        fn epoch(&self) -> u64 {
+            0
+        }
+    }
+    impl Device for Flash {
+        fn name(&self) -> &'static str {
+            "flash"
+        }
+        fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            COUNT.into()
+        }
+        fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, _: u64) {
+            cx.fail("flash is read-only");
+        }
+        fn save(&self) -> Value {
+            json!({})
+        }
+        fn execute_in_place(&self) -> Option<&(dyn ExecuteInPlace + 'static)> {
+            Some(self)
+        }
+    }
+
+    let programs = [
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &[COUNT, 0xe192_6f9f],
+        }, // ldrex r6,[r2]
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &[COUNT, COUNT, WFI],
+        },
+    ];
+    let layout = Layout {
+        ram: 0x4000,
+        mappings: (0..2)
+            .map(|core| json!({"core":core,"address":0,"physical":0,"size":0x4000,"permissions":7}))
+            .collect(),
+        decoders: json!([]),
+        starts: vec![0x3ff8, 0x2000],
+        images: vec![(0x3ff8, programs[0].words.to_vec())],
+    };
+    let run = |engine| {
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut bus = Bus::new(Mode::Strict);
+        bus.register(0x4000, 4096, Box::new(Flash(reads.clone())))
+            .unwrap();
+        let mut b = board_with_bus(engine, &programs, &layout, bus);
+        b.map_mmio(0, 0x4000, 4096, 0x4000).unwrap();
+        [4, 1].map(|count| {
+            b.run_for_instructions(count, 2).unwrap();
+            (
+                reads.load(Ordering::Relaxed),
+                register(&b, 0, Register::Pc),
+                register(&b, 0, arm::CORE[3]),
+                register(&b, 1, arm::CORE[3]),
+                b.instruction_counts(),
+                b.now(),
+            )
+        })
+    };
+    let reference = run("unicorn");
+    assert_eq!(
+        reference,
+        [
+            (0, 0x4000, 1, 2, vec![2, 2], 2),
+            (1024, 0x4004, 2, 2, vec![3, 2], 3)
+        ]
+    );
+    assert_eq!(run("dynarmic"), reference);
+}
+
+#[test]
+fn a_masked_high_irq_wakes_wfi_at_the_next_boundary() {
+    // Separate the SGI store and WFI into distinct turns so the store
+    // cannot force a full boundary on behalf of the hint.
+    let programs = [
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: SGI_TO_SELF,
+            words: &[SEND_SGI, WFI, COUNT, 0xeaff_fffd],
+        },
+        Program {
+            cpsr: IRQS_MASKED,
+            r1: 0,
+            words: &[COUNT, 0xeaff_fffd],
+        },
+    ];
+    let run = |engine: &str, full| {
+        let mut b = board(engine, &programs, &[]);
+        if full {
+            b.state.borrow_mut().gic_guest_accessed = Some(Default::default());
+        }
+        b.run_for_instructions(6, 1).unwrap();
+        let s = b.state.borrow();
+        assert_eq!(s.settled.quiet_boundaries > 0, !full, "{engine}");
+        assert_eq!(s.pins[0], (true, false));
+        drop(s);
+        assert_eq!(b.instruction_counts(), [3, 3], "{engine}");
+        assert_eq!(register(&b, 0, arm::CORE[3]), 1);
+        assert_eq!(register(&b, 1, arm::CORE[3]), 2);
+        everything(&b)
+    };
+    let reference = run("unicorn", true);
+    for engine in engines() {
+        if engine != "unicorn" {
+            assert_eq!(run(engine, true), reference, "{engine}");
+        }
+        assert_eq!(run(engine, false), reference, "{engine}");
+    }
+}
+
+#[test]
+fn quiet_turns_match_full_boundaries_through_wakes_watches_and_restore() {
+    for engine in engines() {
+        let run = |full: bool| {
+            let mut bus = Bus::new(Mode::Strict);
+            // Paired deadlines write the same word. The last writer at
+            // each tick depends on the order in the scheduler's queue.
+            for i in 0..100 {
+                bus.attach(Box::new(Line(vec![(
+                    200 + (i / 2) * 31,
+                    Drive::Store(DATA, i as u32),
+                )])));
+            }
+            bus.register(
+                0x20000,
+                4,
+                Box::new(Line(vec![(101, Drive::Pulse), (1301, Drive::Pulse)])),
+            )
+            .unwrap();
+            let programs = [
+                Program {
+                    cpsr: IRQS_ON,
+                    r1: 0,
+                    words: &[WFI, COUNT, 0xeaff_fffd],
+                },
+                Program {
+                    cpsr: IRQS_ON,
+                    r1: 0x20000,
+                    // Read the device every 32 iterations.
+                    words: &[COUNT, 0xe313_001f, 0x0591_5000, 0xeaff_fffb],
+                },
+            ];
+            let layout = Layout {
+                ram: 0x4000,
+                mappings: json!([
+                    {"core":0,"address":0,"physical":0,"size":0x4000,"permissions":7},
+                    {"core":1,"address":0,"physical":0,"size":0x4000,"permissions":7}
+                ]),
+                decoders: json!([]),
+                starts: vec![0x1000, 0x2000],
+                images: vec![],
+            };
+            let mut b = board_with_bus(engine, &programs, &layout, bus);
+            b.map_mmio(1, 0x20000, 0x1000, 0x20000).unwrap();
+            if full {
+                // A shared controller always needs the full boundary.
+                b.state.borrow_mut().gic_guest_accessed = Some(Default::default());
+            }
+            run_to(&mut b, 511, u64::MAX);
+            let before = everything(&b);
+            let saved = b.checkpoint(None).unwrap();
+            run_to(&mut b, 3600, u64::MAX);
+            let after = everything(&b);
+            b.restore_keyframe(&saved).unwrap();
+            assert_eq!(everything(&b), before);
+            b.transaction_watch_begin(vec![(0x20000, 0x20004)], 500)
+                .unwrap();
+            run_to(&mut b, 3600, u64::MAX);
+            let log = b.transaction_watch_end().unwrap();
+            assert!(!log.transactions.is_empty());
+            assert_eq!(everything(&b), after);
+            assert_eq!(&after.2[..4], &99u32.to_le_bytes());
+            (before, after, json!(log), b.instruction_counts())
+        };
+        assert_eq!(run(false), run(true), "{engine}");
     }
 }

@@ -48,6 +48,14 @@ impl SoftwareInterruptWork {
 
 /// An Arm GIC with a distributor, redistributors and CPU interfaces.
 pub trait InterruptController: Send {
+    /// Whether the scheduler may reuse sampled pins and SGI wake decisions
+    /// across a slice with no controller updates. Both outputs must change
+    /// only through calls by the owning board, independently of time and
+    /// other threads. The controller must also ignore processor security
+    /// (`tracks_processor_security()` must be false).
+    fn outputs_change_only_through_calls(&self) -> bool {
+        false
+    }
     fn distributor_class(&self) -> crate::bus::DeviceClass {
         crate::bus::DeviceClass::Shared
     }
