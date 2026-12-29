@@ -134,6 +134,16 @@ impl MemoryLcd {
         &self.state
     }
 
+    /// Complete rows written since reset. Observational.
+    pub fn row_writes(&self) -> u64 {
+        self.state.row_writes
+    }
+
+    /// Update terminators seen since reset. Observational.
+    pub fn updates(&self) -> u64 {
+        self.state.updates
+    }
+
     /// Grayscale raster with the declared one-bit polarity. This is peer memory,
     /// not evidence that a camera's main display controller produced a frame.
     pub fn raster(&self) -> Vec<u8> {

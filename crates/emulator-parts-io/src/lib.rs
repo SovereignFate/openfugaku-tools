@@ -9,6 +9,7 @@ pub mod lsm6ds;
 pub mod lsm6ds_i2c;
 pub mod memory_lcd;
 pub mod memory_lcd_link;
+pub mod panel_word_stream;
 pub mod power_controller;
 pub mod power_controller_programmer;
 pub mod rl78_programmer;
