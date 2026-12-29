@@ -7,6 +7,7 @@ pub mod i2c;
 pub mod icm42688;
 pub mod lsm6ds;
 pub mod lsm6ds_i2c;
+pub mod memory_lcd;
 pub mod power_controller;
 pub mod power_controller_programmer;
 pub mod rl78_programmer;
