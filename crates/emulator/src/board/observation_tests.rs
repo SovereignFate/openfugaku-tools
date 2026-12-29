@@ -334,6 +334,45 @@ fn host_pc_write_selects_the_state_from_bit_0_on_both_engines() {
 }
 
 #[test]
+fn r5f_host_pc_writes_select_the_instruction_set_from_bit_0_on_both_engines() {
+    const THUMB: u64 = 0x10000;
+    const ARM: u64 = 0x10100;
+    let exercise = |backend| {
+        let mut board = r5f_board_on(backend);
+        board.write_register(0, arm::CPSR, 0xd3).unwrap();
+        words(&board, THUMB, &[0xe7fe_3001]); // Thumb: adds r0, #1; b .
+        words(&board, ARM, &[0xe281_1001, 0xeaff_fffe]); // ARM: add r1, r1, #1; b .
+        let state = |board: &Board| {
+            let regs = arm::CORE.map(|r| board.read_register(0, r).unwrap());
+            (regs, board.read_register(0, arm::CPSR).unwrap())
+        };
+        let mut seen = vec![];
+        for (pc, count) in [(Register::Pc, 1), (arm::PC, 2)] {
+            board.write_register(0, pc, THUMB | 1).unwrap();
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[15], cpsr), (THUMB, 0xf3), "{backend:?} {pc:?}");
+            run(&mut board, 1);
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[0], regs[15], cpsr), (count, THUMB + 2, 0xf3));
+            seen.push((regs, cpsr));
+
+            board.write_register(0, pc, ARM).unwrap();
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[15], cpsr), (ARM, 0xd3), "{backend:?} {pc:?}");
+            run(&mut board, 1);
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[1], regs[15], cpsr), (count, ARM + 4, 0xd3));
+            seen.push((regs, cpsr));
+        }
+        seen
+    };
+    let reference = exercise(RunCpuBackend::Unicorn);
+    if super::factory::dynarmic_available() {
+        assert_eq!(exercise(RunCpuBackend::Dynarmic), reference);
+    }
+}
+
+#[test]
 fn a7_watch_records_both_page_table_aliases_with_the_physical_address() {
     let mut board = a7_board();
     let _mmu = Mmu::new(&board, PAGE);
@@ -634,9 +673,13 @@ fn a7_watch_is_observation_only() {
 // The R-profile path is unchanged: an identity-mapped store is recorded with
 // the same fields as before.
 fn r5f_board() -> Board {
+    r5f_board_on(Default::default())
+}
+
+fn r5f_board_on(cpu_backend: RunCpuBackend) -> Board {
     Graph {
         processors: vec![Processor {
-            cpu_backend: Default::default(),
+            cpu_backend,
             model: Model::CortexR5F,
             registers: vec![(Register::Pc, 0x10000)],
             released: true,

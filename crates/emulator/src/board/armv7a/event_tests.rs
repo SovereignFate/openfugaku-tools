@@ -1208,6 +1208,39 @@ mod spent_budget {
         compare(0x1000, LOAD, TARGET, 0xd3, 0);
     }
 
+    fn install_thumb_handler(b: &Board, vector: u64) {
+        let sctlr = cp(0, 1, 0, 0);
+        let value = b.coprocessor(0, sctlr, None).unwrap();
+        b.coprocessor(0, sctlr, Some(value | (1 << 30))).unwrap(); // SCTLR.TE
+        // Thumb: movs r6, #42; b .
+        b.write_physical(vector, &0xe7fe_262au32.to_le_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn data_abort_enters_the_thumb_handler_when_sctlr_te_is_set() {
+        let run = |engine| {
+            let mut b = fixture(engine, 0x1000, LOAD, TARGET, IRQS_MASKED, 0);
+            install_thumb_handler(&b, 0x10);
+            // The ldr at 0x1004 faults on the missing section descriptor.
+            b.run_for_instructions(2, 2).unwrap();
+            let entry = snapshot(&b);
+            let dfar = b.coprocessor(0, cp(0, 6, 0, 0), None).unwrap();
+            let dfsr = b.coprocessor(0, cp(0, 5, 0, 0), None).unwrap();
+            b.run_for_instructions(1, 2).unwrap();
+            (entry, dfar, dfsr, snapshot(&b))
+        };
+        let reference = run("unicorn");
+        assert_eq!(run("dynarmic"), reference);
+        let (entry, dfar, dfsr, next) = reference;
+        assert_eq!(entry.entries.data_abort, 1);
+        assert_eq!((dfar, dfsr), (TARGET, 5)); // section translation fault
+        assert_eq!((entry.regs[15], entry.cpsr), (0x10, 0x1f7)); // Thumb, Abort
+        assert_eq!((entry.regs[14], entry.spsr), (0x100c, Some(0xd3)));
+        assert_eq!(entry.regs[6], 0);
+        assert_eq!((next.regs[6], next.regs[15], next.cpsr), (42, 0x12, 0x1f7));
+    }
+
     #[test]
     fn pending_irq() {
         compare(PAGE_END, UNMASK_IRQ, TARGET, 0xd3, 0);
@@ -1312,6 +1345,38 @@ mod spent_budget {
                 assert_eq!(next.regs[14], TARGET + 4);
             }
         }
+    }
+
+    #[test]
+    fn irq_enters_the_thumb_handler_when_sctlr_te_is_set() {
+        let run = |engine| {
+            let mut b = fixture(engine, 0x1000, COUNT, TARGET, IRQS_ON, 0);
+            install_thumb_handler(&b, 0x18);
+            // Stop at the engine exit before the scheduler runs the handler.
+            let cpu = b.cpu(0).unwrap();
+            cpu.set_interrupt(fujimod_emulator_cpu::Interrupt::Irq, true)
+                .unwrap();
+            cpu.set_loop_window(false).unwrap();
+            cpu.run(fujimod_emulator_cpu::Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(1),
+            })
+            .unwrap();
+            b.state.borrow_mut().sync(cpu, 0).unwrap();
+            let entry = snapshot(&b);
+            b.run_for_instructions(1, 1).unwrap();
+            (entry, snapshot(&b))
+        };
+        let reference = run("unicorn");
+        assert_eq!(run("dynarmic"), reference);
+        let (entry, next) = reference;
+        assert_eq!(entry.entries.irq, 1);
+        assert_eq!((entry.regs[15], entry.cpsr), (0x18, 0x1f2)); // Thumb, IRQ
+        assert_eq!((entry.regs[14], entry.spsr), (0x1004, Some(0x53)));
+        assert_eq!(entry.regs[6], 0);
+        assert_eq!((next.regs[6], next.regs[15], next.cpsr), (42, 0x1a, 0x1f2));
     }
 
     #[test]
