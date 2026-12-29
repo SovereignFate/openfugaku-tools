@@ -1,0 +1,61 @@
+{
+  "target": "xm5-130",
+  "firmware_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
+  "arch": "aarch64",
+  "abi": "aapcs64-lp64-le",
+  "mode": "emulator",
+  "live_safe": false,
+  "region": {
+    "address": 2097152,
+    "size": 65536
+  },
+  "regions": [
+    {
+      "file": "flash-reader.bin",
+      "address": 2097152,
+      "size": 61568,
+      "sha256": "1b8001f1022f00ca0b8499bd1dab73dd7dd77f829998e2b785a9900b0a3366a7"
+    }
+  ],
+  "symbols": [
+    {
+      "name": "flash_reader",
+      "address": 2097152,
+      "size": 56,
+      "type": "STT_FUNC"
+    },
+    {
+      "name": "flash_reader_request",
+      "address": 2097216,
+      "size": 24,
+      "type": "STT_OBJECT"
+    },
+    {
+      "name": "flash_reader_result",
+      "address": 2097240,
+      "size": 40,
+      "type": "STT_OBJECT"
+    },
+    {
+      "name": "flash_reader_buffer",
+      "address": 2097280,
+      "size": 61440,
+      "type": "STT_OBJECT"
+    }
+  ],
+  "entrypoints": [
+    {
+      "name": "flash_reader",
+      "address": 2097152
+    }
+  ],
+  "stock_symbols": [
+    {
+      "name": "flash_read",
+      "address": 21578348,
+      "size": 48
+    }
+  ],
+  "inits": [],
+  "words": []
+}

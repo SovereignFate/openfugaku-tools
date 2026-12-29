@@ -1,0 +1,46 @@
+{
+  "schema": "xp5-cmd-callback-experiment-v2",
+  "firmware_id": "xm5-130",
+  "firmware_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
+  "arena": {
+    "address": 2097152,
+    "size": 65536
+  },
+  "callback": 35995528,
+  "instruction_cache_sync": 641168,
+  "command_token": 25109400,
+  "registered_scratch": {
+    "address": 278528000,
+    "size": 65536
+  },
+  "translation": {
+    "root_pointer": 978584,
+    "root": 1081344,
+    "path": [
+      {
+        "kind": "table",
+        "address": 1081344,
+        "value": 1093635
+      },
+      {
+        "kind": "block",
+        "address": 1093640,
+        "value": 2098697
+      }
+    ]
+  },
+  "code_ranges": [
+    {
+      "address": 641144,
+      "size": 380
+    },
+    {
+      "address": 51340872,
+      "size": 768
+    },
+    {
+      "address": 22919632,
+      "size": 264
+    }
+  ]
+}

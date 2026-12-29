@@ -1,0 +1,55 @@
+{
+  "format_version": 2,
+  "firmware_id": "xm5-130",
+  "firmware_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
+  "facts": {
+    "load_map": {
+      "value": {
+        "units": [
+          {
+            "role": "resident",
+            "address": 528384,
+            "declared_size": 123584,
+            "bss": 0,
+            "bss_size": 0,
+            "source": {
+              "dat_offset": 787132,
+              "size": 123584,
+              "compression": "raw",
+              "decoded_size": 123584,
+              "sha256": "a93509990cd55fcd05e946d89016da638d133e48ae72bf35abea8d7deb134b31"
+            }
+          },
+          {
+            "role": "resident",
+            "address": 18616320,
+            "declared_size": 29247904,
+            "bss": 35991552,
+            "bss_size": 4096,
+            "source": {
+              "dat_offset": 10224316,
+              "size": 8161688,
+              "compression": "method4",
+              "decoded_size": 29247904,
+              "sha256": "6580323aa7138668ddb3281e1ebf0fa87a927fe414e320184630e1089d07f6a2"
+            }
+          },
+          {
+            "role": "resident",
+            "address": 47820800,
+            "declared_size": 23113728,
+            "bss": 0,
+            "bss_size": 0,
+            "source": {
+              "dat_offset": 18481852,
+              "size": 9896764,
+              "compression": "method4",
+              "decoded_size": 23113728,
+              "sha256": "8bd88929e684021633b7eedef4669794fc15077c5b59318f5a136322551d621f"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "catalog": "/home/topre/Documents/ml-projects/openfugaku-tools/catalog",
+  "runtime": "/home/topre/Documents/ml-projects/openfugaku-tools/research/xm5-flash-reader/runtime",
+  "selections": [
+    {
+      "firmware_id": "xm5-130",
+      "update": "/tmp/opencode/xm5-sd-card/FWUP0034.DAT",
+      "load_map": "/home/topre/Documents/ml-projects/openfugaku-tools/research/xm5-flash-reader/load-map.json",
+      "callback": "/home/topre/Documents/ml-projects/openfugaku-tools/research/xm5-flash-reader/callback.json",
+      "bulk": "/home/topre/Documents/ml-projects/openfugaku-tools/research/xm5-flash-reader/bulk-state.json",
+      "manifest": "/home/topre/Documents/ml-projects/openfugaku-tools/research/xm5-flash-reader/manifest.json",
+      "command": [
+        "true"
+      ],
+      "display": {
+        "id": "xm5-130",
+        "sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c"
+      }
+    }
+  ]
+}

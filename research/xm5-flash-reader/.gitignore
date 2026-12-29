@@ -1,0 +1,7 @@
+# Regenerable build outputs. prepare.py re-assembles flash-reader.bin from
+# helper.S; flash_reader_build re-stages runtime/. Source of truth is helper.S
+# + prepare.py + the config JSONs (manifest/callback/load-map/bulk-state/stage).
+# Matches the research/xh1-215-flash-reader source-only convention.
+flash-reader.bin
+helper.o
+runtime/

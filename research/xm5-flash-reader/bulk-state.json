@@ -1,0 +1,15 @@
+{
+  "firmware_id": "xm5-130",
+  "firmware_sha256": "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c",
+  "guard_offset": 163,
+  "debug_offset": 247,
+  "system_mode": {
+    "required": 7,
+    "address": 45197424
+  },
+  "registered_buffer": 71435752,
+  "source_state": 77236016,
+  "configuration_pointer": 36406504,
+  "configuration_bytes": 9830400,
+  "capacity": 65536
+}
