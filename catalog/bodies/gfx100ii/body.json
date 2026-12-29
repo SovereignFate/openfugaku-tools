@@ -6,8 +6,20 @@
   "dram_bytes": 3221225472,
   "hardware": {
     "board": {
+      "block_overrides": [
+        {
+          "block_id": "gpio",
+          "device": {
+            "model": "xp5_gpio",
+            "pad_model": "data-latch",
+            "basis": "GFX 100 II 2.51 stock reset-stage code at 0x28e8 constructs pin 0x90004 and passes zero to 0x72a0. The GPIO helper writes mask 0x00100000 to port 9 data at 0xff907240 through 0x7e7c. The stock power-cut function at 0x14754e8 instead passes one for this pin at 0x1475588, through the same masked-data semantics at 0x147615c. Thus the shared X-S20 active-high hold assumption on GPIO 9.4 is not established for GFX and falsely cuts supply during stock initialization. Keep the GPIO register and pad model without inheriting that unverified supply connection, as the X-T50 body does; no GFX supply polarity or alternate power-controller binding is claimed."
+          }
+        }
+      ],
       "dram_basis": "The stock bus-drain selector (0x15c7540 in firmware 2.50, 0x15c7548 in firmware 2.51) ends the first memory region at 0xc0000000 and names two further bus ports at 0x1c0000000 and 0x2c0000000, so installed capacity is larger and unmeasured.",
-      "limits": []
+      "limits": [
+        "GPIO 9.4's physical role and the GFX power-controller supply binding are unverified. Removing the inherited X-S20 latch assumption does not establish GFX power-off, wake or power-cycle behavior."
+      ]
     },
     "inputs": {
       "kind": "xp5",

@@ -4402,6 +4402,24 @@ mod completion_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn gfx_gpio_does_not_inherit_an_unverified_supply_latch() {
+        use super::{catalog_dram, device_windows};
+        use fujimod_catalog_resolution::ResolvedConfiguration;
+
+        for (id, has_latch) in [("gfx100ii-251", false), ("xs20-330", true)] {
+            let resolved = ResolvedConfiguration::bundled(id).unwrap();
+            let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
+            let gpio = windows
+                .iter()
+                .find(|window| window.kind == "gpio")
+                .unwrap();
+            assert_eq!(gpio.base, 0xff90_7000, "{id}");
+            assert_eq!(gpio.options.contains_key("power_latch"), has_latch, "{id}");
+            assert!(gpio.options.contains_key("pad_model"), "{id}");
+        }
+    }
+
+    #[test]
     fn companion_backend_uses_available_dynarmic_and_preserves_overrides() {
         use super::{RunCpuBackend, companion_backend};
 
