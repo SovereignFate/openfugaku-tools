@@ -68,6 +68,19 @@ fn confirmed_combinations_load_from_controls() {
                 .collect::<Vec<_>>(),
             ["quick_menu_button", "front_command_dial.press"]
         );
+        assert_eq!(xm5.boot[&BootMode::Service].usb, Some(true));
+        assert_eq!(
+            xm5.boot[&BootMode::Service]
+                .hold
+                .iter()
+                .map(|input| input.id.as_str())
+                .collect::<Vec<_>>(),
+            ["focus_stick.up", "shutter_button"]
+        );
+        assert_eq!(
+            xm5.boot[&BootMode::Service].hold[1].stage.as_deref(),
+            Some("full")
+        );
         let xs20 = catalog
             .resolve_firmware("xs20-330")
             .unwrap()
