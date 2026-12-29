@@ -10815,6 +10815,7 @@ mod tests {
         Load,
         ByteLoad,
         Store,
+        ExclusiveStore,
         ProjectedLoad,
     }
 
@@ -10863,6 +10864,7 @@ mod tests {
             DeviceFpAccess::Load => (0xe591_0000u32, 1, 0x12), // ldr r0, [r1]
             DeviceFpAccess::ByteLoad => (0xe5d1_0000, 1, 0x12), // ldrb r0, [r1]
             DeviceFpAccess::Store => (0xe581_0000, 1, 0x56),   // str r0, [r1]
+            DeviceFpAccess::ExclusiveStore => (0xe191_2f9f, 2, 0x56), // ldrex r2, [r1]
             DeviceFpAccess::ProjectedLoad => (0xe591_0000, 2, 0x34),
         };
         if matches!(access, DeviceFpAccess::ProjectedLoad) {
@@ -10886,6 +10888,14 @@ mod tests {
             .unwrap();
         cpu.write_memory(0x1004, &0xeaff_fffeu32.to_le_bytes())
             .unwrap(); // b .
+        if matches!(access, DeviceFpAccess::ExclusiveStore) {
+            // The store-exclusive reaches the device through its own callback.
+            cpu.write_memory(0x1004, &0xe181_3f90u32.to_le_bytes())
+                .unwrap(); // strex r3, r0, [r1]
+            cpu.write_memory(0x1008, &0xeaff_fffeu32.to_le_bytes())
+                .unwrap(); // b .
+            cpu.set_reg(3, 0x77);
+        }
         cpu.set_reg(0, 0x56);
         cpu.set_reg(1, 0x8000);
         unsafe { ffi::dynarmic_set_fpscr(cpu.inst, fpscr) };
@@ -10897,6 +10907,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cpu.reg(0), expected_r0, "{access:?}");
+        if matches!(access, DeviceFpAccess::ExclusiveStore) {
+            assert_eq!(cpu.reg(2), 0x12, "{access:?}");
+            assert_eq!(cpu.reg(3), 0, "the exclusive store succeeds");
+        }
         assert_eq!(
             seen.get(),
             [0x3fb9_9999_9999_999a, 0x0008_0000_0000_0000],
@@ -10918,6 +10932,11 @@ mod tests {
     }
 
     #[test]
+    fn device_exclusive_stores_do_not_set_guest_fpscr_flags() {
+        check_device_fp(DeviceFpAccess::ExclusiveStore, 0);
+    }
+
+    #[test]
     fn projected_device_reads_do_not_set_guest_fpscr_flags() {
         check_device_fp(DeviceFpAccess::ProjectedLoad, 0);
     }
@@ -10931,6 +10950,7 @@ mod tests {
             DeviceFpAccess::Load,
             DeviceFpAccess::ByteLoad,
             DeviceFpAccess::Store,
+            DeviceFpAccess::ExclusiveStore,
             DeviceFpAccess::ProjectedLoad,
         ] {
             check_device_fp(access, toward_zero_and_flush);

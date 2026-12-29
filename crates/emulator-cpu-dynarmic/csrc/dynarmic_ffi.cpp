@@ -402,8 +402,13 @@ public:
         // Serial A7 accesses must expose both bus cycles even on mismatch.
         // Other profiles and parallel RAM retain their native CAS path.
         bool handled = false;
-        const bool success = callbacks.write_exclusive(
-            callbacks.user_data, address, sizeof(T), value, expected, &handled);
+        bool success = false;
+        {
+            // A handled store can reach a device. The native RAM path below needs no guard.
+            [[maybe_unused]] CallbackMxcsr mxcsr;
+            success = callbacks.write_exclusive(
+                callbacks.user_data, address, sizeof(T), value, expected, &handled);
+        }
         if (handled) return success;
         if (auto* p = ram_write_ptr(address, sizeof(T))) {
             if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
