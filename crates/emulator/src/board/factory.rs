@@ -1031,11 +1031,9 @@ impl Graph {
         };
         let shared_memory = fujimod_emulator_cpu_unicorn::memory::SharedMemory::default();
         let engines = Engines::new(&self, &options, &ram, &shared_memory)?;
-        ram.checkpoint_all_pages = options.dynarmic_a64
-            || self
-                .processors
-                .iter()
-                .any(|p| p.cpu_backend == RunCpuBackend::Dynarmic && p.model == Model::CortexA7);
+        // A64 native stores bypass dirty tracking. A32 observers instead
+        // gate inline writes on the first tracked store to each page.
+        ram.checkpoint_all_pages = options.dynarmic_a64;
         ram.all_code_writers_report = true;
         ram.window_dma_tracking =
             options.parallel_window_ticks.is_some() && options.engine == RunEngine::Unicorn;

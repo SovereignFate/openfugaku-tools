@@ -685,6 +685,7 @@ struct CoreShared {
     fastmem_ro_pages: RefCell<BTreeSet<u32>>,
     observed_backings: RefCell<Vec<BackingObserver>>,
     has_observed_backings: Cell<bool>,
+    last_marked_page: Cell<usize>,
 
     // Keep one hot flat translation per access kind. A device access
     // cannot displace the RAM page used by the surrounding instructions.
@@ -764,6 +765,13 @@ impl CoreShared {
         }
         let start = pointer.addr();
         let end = start + bytes;
+        // Repeated callbacks and successful exclusives often target the same
+        // page. Observers cover whole 4 KiB pages and keep their bits until
+        // re-arm, even across changes to the guest's virtual mappings.
+        let page_base = start & !4095;
+        if page_base == self.last_marked_page.get() && end - page_base <= 4096 {
+            return;
+        }
         for range in self.observed_backings.borrow().iter() {
             let base = range.backing.as_ptr().addr();
             let first = start.max(base);
@@ -785,6 +793,9 @@ impl CoreShared {
                     }
                 }
             }
+        }
+        if bytes != 0 {
+            self.last_marked_page.set(page_base);
         }
     }
 
@@ -1724,7 +1735,9 @@ impl CoreShared {
             }
         }
         self.fastmem_ro_pages.borrow_mut().clear();
-        self.fastmem_populated.set(false);
+        // Observed RAM cannot use fastmem. Treat the empty set as complete
+        // until observe_backings changes the policy and clears it again.
+        self.fastmem_populated.set(self.has_observed_backings.get());
     }
 
     fn vfp_permitted_shared(&self) -> bool {
@@ -1809,7 +1822,7 @@ impl CoreShared {
             || self.rprofile.is_some()
             || self.fastmem_page_size < 4096
             || !self.fastmem_page_size.is_power_of_two()
-            || !self.observed_backings.borrow().is_empty()
+            || self.has_observed_backings.get()
         {
             return;
         }
@@ -2040,7 +2053,9 @@ impl CoreShared {
             self.watch_code_backing(descriptor.cast());
         }
         let write_allowed = !self.thumb_observe_stores.get()
-            && (access == Access::Write || self.observed_backings.borrow().is_empty())
+            && (access == Access::Write
+                || !self.has_observed_backings.get()
+                || backing_page.addr() == self.last_marked_page.get())
             && self.inline_writes_allowed(backing_page, canonical)
             && (self.rprofile.is_none() && access == Access::Write
                 || self
@@ -3320,6 +3335,7 @@ impl Core {
             fastmem_ro_pages: RefCell::new(BTreeSet::new()),
             observed_backings: RefCell::new(Vec::new()),
             has_observed_backings: Cell::new(false),
+            last_marked_page: Cell::new(0),
 
             recent_ram: std::array::from_fn(|_| Cell::new(None)),
             recent_device: std::array::from_fn(|_| Cell::new(None)),
@@ -3990,7 +4006,8 @@ impl Core {
         {
             return true;
         }
-        if shared.thumb_only || shared.has_observed_backings.get() {
+        // A7 stores mark the resolved backing directly, including local CAS.
+        if shared.thumb_only || (shared.rprofile.is_some() && shared.has_observed_backings.get()) {
             return false;
         }
         let local = shared.parallel_ram.get() && shared.local_exclusive.get();
@@ -4100,6 +4117,8 @@ impl Core {
                         }
                     }
                     if monitors.written(Some((canonical, size))).is_err() {
+                        // The write already landed even if monitor accounting failed.
+                        shared.mark_backing_write(pointer, size);
                         return false;
                     }
                 }
@@ -4296,7 +4315,11 @@ impl Core {
                                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, size);
                             }
                         }
-                        monitors.written(Some((canonical, size)))?;
+                        if let Err(error) = monitors.written(Some((canonical, size))) {
+                            // STREX already committed, even on an accounting error.
+                            self.shared.mark_backing_write(pointer, size);
+                            return Err(error);
+                        }
                     }
                     (success, monitors.active())
                 };
@@ -6099,6 +6122,7 @@ impl Cpu for Core {
         observers.clear();
         observers.extend_from_slice(ranges);
         self.shared.has_observed_backings.set(!observers.is_empty());
+        self.shared.last_marked_page.set(0);
         drop(observers);
         self.shared.clear_inline_pages();
         Ok(())
@@ -7067,6 +7091,150 @@ mod tests {
         cpu.revalidate_code().unwrap();
         run(0x1fff, 9);
         run(0x4fff, 9);
+    }
+
+    #[test]
+    fn cached_mark_covers_one_backing_page_until_rearm() {
+        let data = Backing::aligned_zeros(8192, 4096).unwrap();
+        let tracker = memory::pages::Tracker::new(data.len());
+        let pointer = NonNull::new(data.as_ptr()).unwrap();
+        let observer = tracker.observer(pointer).unwrap();
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        unsafe {
+            cpu.map_backing(0x1000, data.len(), 3, pointer).unwrap();
+            cpu.map_backing(0x4000, data.len(), 3, pointer).unwrap();
+            cpu.observe_backings(&[observer]).unwrap();
+        }
+        tracker.assume_uniform(0);
+        cpu.write_memory(0x1000, &[1]).unwrap();
+        // An alias can reuse the mark, but a write that extends into the
+        // next page must still set the second bit.
+        let read_alias = || {
+            cpu.shared
+                .install_inline_page(0x4000, data.as_ptr(), Access::Read);
+            let slot = cpu.shared.inline_page(0x4000);
+            assert!(!slot.is_null());
+            slot.addr() & 1
+        };
+        assert_eq!(read_alias(), 0);
+        cpu.write_memory(0x4ffe, &[2, 3, 4, 5]).unwrap();
+        let saved = unsafe { tracker.capture(data.as_ptr()) };
+        assert_eq!(saved.page(0).unwrap()[4094..], [2, 3]);
+        assert_eq!(saved.page(1).unwrap()[..2], [4, 5]);
+        unsafe { cpu.observe_backings(&[observer]) }.unwrap();
+        assert_eq!(read_alias(), 1);
+    }
+
+    #[test]
+    fn rearmed_backing_tracks_inline_thumb_push() {
+        let stack = Backing::aligned_zeros(4096, 4096).unwrap();
+        let tracker = memory::pages::Tracker::new(stack.len());
+        let pointer = NonNull::new(stack.as_ptr()).unwrap();
+        let cpu = Core::new(Model::CortexM4).unwrap();
+        cpu.map_zeroed(0x1000, 4096, 7).unwrap();
+        unsafe { cpu.map_backing(0x4000, stack.len(), 3, pointer) }.unwrap();
+        // LDR r2, [sp] installs a read-only slot before PUSH {r0,r1}.
+        cpu.write_memory(0x1000, &[0x00, 0x9a, 0x03, 0xb4, 0xfe, 0xe7])
+            .unwrap();
+        tracker.assume_uniform(0);
+        for value in [19u32, 42] {
+            unsafe { cpu.observe_backings(&[tracker.observer(pointer).unwrap()]) }.unwrap();
+            cpu.set_reg(0, value);
+            cpu.set_reg(1, value + 1);
+            cpu.set_reg(13, 0x4100);
+            cpu.run_mprofile_batch(
+                Run {
+                    begin: 0x1001,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(3),
+                },
+                &mut |_| Ok(MProfileAction::Execute),
+            )
+            .unwrap();
+            assert_eq!(cpu.reg(13), 0x40f8);
+            assert_eq!(cpu.shared.thumb_ram_store_callbacks.get(), 0);
+            let saved = unsafe { tracker.capture(stack.as_ptr()) };
+            assert_eq!(
+                saved.page(0).unwrap()[0xf8..0x100],
+                [value, value + 1].map(u32::to_le_bytes).concat()
+            );
+        }
+    }
+
+    #[test]
+    fn a_stepped_strex_marks_the_page_even_if_monitor_accounting_fails() {
+        let data = Backing::aligned_zeros(4096, 4096).unwrap();
+        let tracker = memory::pages::Tracker::new(data.len());
+        let pointer = NonNull::new(data.as_ptr()).unwrap();
+        let (cpu, monitors, owner, _) = owned_exclusive_core(&[]);
+        unsafe { cpu.map_backing(0x8000, data.len(), 3, pointer) }.unwrap();
+        tracker.assume_uniform(0);
+        unsafe { cpu.observe_backings(&[tracker.observer(pointer).unwrap()]) }.unwrap();
+
+        // Inject a range error in the monitor only. A real mapping rejects
+        // this canonical base; the host pointer and offset remain valid.
+        let canonical = u64::MAX - 3;
+        let mut mappings = cpu.shared.mappings.borrow_mut();
+        let Mapping::Backing { canonical_base, .. } = mappings.get_mut(&0x8000).unwrap() else {
+            unreachable!()
+        };
+        *canonical_base = canonical;
+        drop(mappings);
+        monitors.lock().unwrap().load(owner, canonical, 4);
+        cpu.set_reg(2, 0x8000);
+        cpu.set_reg(0, 42);
+        let context = BoardExclusive { monitors, owner };
+        let result = cpu.execute_exclusive_fast(0xe182_4f90, cpu.cpsr(), &context);
+        assert!(matches!(result, Err(message) if message == "exclusive write range overflow"));
+        let saved = unsafe { tracker.capture(data.as_ptr()) };
+        assert_eq!(saved.page(0).unwrap()[..4], 42u32.to_le_bytes());
+    }
+
+    #[test]
+    fn rearmed_backing_keeps_exclusives_in_the_native_batch() {
+        for local in [false, true] {
+            let data = Backing::aligned_zeros(4096, 4096).unwrap();
+            let tracker = memory::pages::Tracker::new(data.len());
+            let pointer = NonNull::new(data.as_ptr()).unwrap();
+            let (cpu, monitors, _, _) = owned_exclusive_core(&[
+                0xe192_0f9f, // ldrex r0, [r2]
+                0xe280_0001, // add r0, r0, #1
+                0xe182_4f90, // strex r4, r0, [r2]
+                armv7a::CLREX,
+                0xeaff_fffe, // b .
+            ]);
+            unsafe { cpu.map_backing(0x8000, data.len(), 3, pointer) }.unwrap();
+            if local {
+                cpu.enable_parallel_ram(monitors.clone(), true);
+                let mut monitors = monitors.lock().unwrap();
+                monitors.set_value_checked(true);
+                monitors.begin_write_watch_window();
+            }
+            cpu.set_reg(2, 0x8000);
+            tracker.assume_uniform(0);
+            for value in [1u32, 2] {
+                unsafe { cpu.observe_backings(&[tracker.observer(pointer).unwrap()]) }.unwrap();
+                let attempts = cpu.shared.native_attempts.get();
+                cpu.set_loop_window(true).unwrap();
+                cpu.run(Run {
+                    begin: 0x1000,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(8),
+                })
+                .unwrap();
+                assert_eq!(cpu.instruction_progress(), Some(8));
+                assert_eq!(cpu.reg(4), 0);
+                // A replay can produce the same bytes but needs another JIT entry.
+                assert_eq!(cpu.shared.native_attempts.get() - attempts, 1);
+                let saved = unsafe { tracker.capture(data.as_ptr()) };
+                assert_eq!(saved.page(0).unwrap()[..4], value.to_le_bytes());
+            }
+            if local {
+                monitors.lock().unwrap().end_write_watch_window();
+            }
+        }
     }
 
     #[test]

@@ -380,6 +380,10 @@ impl Core {
                 && (!write || !shared.code_tracker.overlaps(pointer, len as usize))
             {
                 if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+                    // The whole transfer can run without a store callback.
+                    if write {
+                        shared.mark_backing_write(pointer, len as usize);
+                    }
                     shared.install_inline_page(start, pointer, access);
                 }
                 return;
