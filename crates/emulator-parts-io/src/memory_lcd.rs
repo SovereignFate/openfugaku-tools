@@ -351,6 +351,45 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_240_by_320_update_retains_every_addressed_row() {
+        let mut lcd = MemoryLcd::new(Options {
+            columns: 240,
+            rows: 320,
+            one_is_white: true,
+            initial_high: false,
+        })
+        .unwrap();
+        for row in (1..=320).rev() {
+            lcd.write_word(header(row)).unwrap();
+            for _ in 0..15 {
+                lcd.write_word(0xffff).unwrap();
+            }
+        }
+        assert_eq!(lcd.state.row_writes, 320);
+        assert_eq!(lcd.state.updates, 0);
+        assert_eq!(lcd.raster(), vec![255; 240 * 320]);
+        lcd.write_word(0).unwrap();
+        assert_eq!(lcd.state.updates, 1);
+        assert_eq!(lcd.checkpoint().unwrap().blobs()[0].len(), 9600);
+    }
+
+    #[test]
+    fn counters_cannot_wrap_or_partially_accept_a_word() {
+        let mut lcd = MemoryLcd::new(options()).unwrap();
+        lcd.state.updates = u64::MAX;
+        let before = lcd.state.clone();
+        assert!(lcd.write_word(0).is_err());
+        assert_eq!(lcd.state, before);
+        lcd.state.updates = 0;
+        lcd.write_word(header(1)).unwrap();
+        lcd.write_word(0x8000).unwrap();
+        lcd.state.row_writes = u64::MAX;
+        let before = lcd.state.clone();
+        assert!(lcd.write_word(0).is_err());
+        assert_eq!(lcd.state, before);
+    }
+
+    #[test]
     fn geometry_is_bounded_and_word_aligned() {
         for (columns, rows) in [(0, 1), (17, 1), (1040, 1), (16, 0), (16, 512)] {
             assert!(
