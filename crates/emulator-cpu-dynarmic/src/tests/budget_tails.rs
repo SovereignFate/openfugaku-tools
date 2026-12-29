@@ -57,10 +57,127 @@ fn cp(crn: u32) -> arm::Coprocessor {
     }
 }
 
-fn enable_mmu(cpu: &Core) {
+fn enable_mmu(cpu: &dyn Cpu) {
     cpu.coprocessor(cp(2), Some(0x4000)).unwrap();
     cpu.coprocessor(cp(3), Some(1)).unwrap();
     cpu.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+}
+
+fn translated_turn(cpu: &dyn Cpu, begin: u64) -> [u64; 4] {
+    cpu.set_loop_window(true).unwrap();
+    let exit = cpu
+        .run(Run {
+            begin,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(2),
+        })
+        .unwrap();
+    assert!(matches!(exit, Exit::Stopped), "{exit:?}");
+    let mut state = [0; 4];
+    cpu.read_scalars(&[arm::CORE[0], Register::Pc, arm::CPSR], &mut state[..3])
+        .unwrap();
+    state[3] = cpu.instruction_progress().unwrap();
+    state
+}
+
+fn unicorn_a7() -> fujimod_emulator_cpu_unicorn::aprofile::Core {
+    use fujimod_emulator_cpu_unicorn::{Library, aprofile};
+    let raw = Library::linked()
+        .unwrap()
+        .open(Model::CortexA7, 1 << 20)
+        .unwrap();
+    aprofile::Core::new(raw, Default::default()).unwrap()
+}
+
+#[test]
+fn native_turn_after_restore_uses_the_saved_table() {
+    let run = |cpu: &dyn Cpu| {
+        cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+        cpu.set_armv7a_owner_exclusives(true).unwrap();
+        cpu.map_zeroed(0, 0x104000, 7).unwrap();
+        cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(0x4000, &0x0000_0c02u32.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(0x8000, &0x0010_0c02u32.to_le_bytes())
+            .unwrap();
+        // The two tables put different ADD loops at both virtual addresses.
+        for (base, add) in [(0, 0xe280_0001u32), (0x100000, 0xe280_0002)] {
+            for pc in [0x1000, 0x2000] {
+                cpu.write_memory(
+                    base + pc,
+                    &[add, 0xeaff_fffd].map(u32::to_le_bytes).concat(),
+                )
+                .unwrap();
+            }
+        }
+        enable_mmu(cpu);
+        let first = translated_turn(cpu, 0x1000);
+        let saved = cpu.snapshot(None).unwrap();
+        cpu.coprocessor(cp(2), Some(0x8000)).unwrap();
+        let second = translated_turn(cpu, 0x2000);
+        cpu.restore(&*saved).unwrap();
+        [first, second, translated_turn(cpu, first[1])]
+    };
+    let expected = run(&unicorn_a7());
+    assert_eq!(expected.map(|s| s[0]), [1, 3, 2]);
+    let core = Core::new(Model::CortexA7).unwrap();
+    assert_eq!(run(&core), expected);
+    assert_eq!(core.shared.native_entries.get(), 6);
+}
+
+#[test]
+fn cached_entry_respects_user_execute_permissions() {
+    let run = |cpu: &dyn Cpu, check_page: &dyn Fn(bool)| {
+        cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+        cpu.map_zeroed(0, 0x102000, 7).unwrap();
+        cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+            .unwrap();
+        // Domain zero is a client. Both modes can run the first section,
+        // but AP=01 in the second allows only privileged instruction fetch.
+        cpu.write_memory(0x4000, &0x0000_0c02u32.to_le_bytes())
+            .unwrap();
+        cpu.write_memory(0x4004, &0x0010_0402u32.to_le_bytes())
+            .unwrap();
+        let target = 0x101000;
+        for (pc, branch) in [
+            (0x1000, 0xea03_fffdu32),
+            (target, 0xeaff_fffd),
+            (0xc, 0xeaff_fffd),
+        ] {
+            cpu.write_memory(pc, &[0xe280_0001, branch].map(u32::to_le_bytes).concat())
+                .unwrap();
+        }
+        enable_mmu(cpu);
+        [0xd3u32, 0xd0].map(|cpsr| {
+            cpu.write_register(arm::CPSR, &cpsr.to_le_bytes()).unwrap();
+            let branch = translated_turn(cpu, 0x1000);
+            check_page(cpsr == 0xd3);
+            // Run the second turn wherever the first one left the core,
+            // including the handler when the user fetch was refused.
+            [branch, translated_turn(cpu, branch[1])]
+        })
+    };
+    let reference = run(&unicorn_a7(), &|_| {});
+    let compare = |read_word| {
+        let core = Core::new(Model::CortexA7).unwrap();
+        core.shared.read_entry_word.set(read_word);
+        let turns = run(&core, &|privileged| {
+            assert_eq!(core.shared.kept_fetch_word(0x101000).is_some(), privileged);
+        });
+        assert_eq!(core.shared.native_entries.get(), 8);
+        turns
+    };
+    let cached = compare(false);
+    let original = compare(true);
+    assert_eq!(cached, original, "aligned shortcut versus reading the word");
+    assert_eq!(reference[0][1], [2, 0x101000, 0xd3, 2]);
+    assert_eq!(reference[1], [[3, 0xc, 0x1d7, 2], [4, 0xc, 0x1d7, 2]]);
+    assert_eq!(
+        cached, reference,
+        "Dynarmic versus Unicorn, by mode and turn"
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,9 +343,8 @@ fn edge_run(edge: Edge, stepping: bool) -> State {
             123
         }
     );
-    // The aborting access and the missing fetch do not retire.
+    // A faulting load enters, but a refused fetch has no entry.
     let expected = match edge {
-        DataAbort => 2,
         FetchAbort => 4,
         _ => 3,
     };

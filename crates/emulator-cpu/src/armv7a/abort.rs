@@ -276,11 +276,24 @@ pub fn enter(cpu: &dyn Cpu, fetch: bool) -> Result<(), String> {
             |crn, crm, opc2| c.cp(core, crn, crm, 0, opc2).map(|v| v as u32),
             c.reg(core, arm::CPSR)?,
         )?;
-        let status = mmu
-            .translate(pc, Access::Fetch, mmu.user, |a| c.table_word(a))?
+        let fetch = |address| mmu.translate(address, Access::Fetch, mmu.user, |a| c.table_word(a));
+        let mut address = pc;
+        let mut result = fetch(pc)?;
+        // A wide Thumb instruction can start on an executable page
+        // and fault on its second half. IFAR identifies that half, but
+        // the return address still derives from the instruction PC.
+        if result.is_ok() && pc & 4095 == 4094 && c.reg(core, arm::CPSR)? & 32 != 0 {
+            let mut first = [0; 2];
+            cpu.read_virtual(pc.into(), Access::Fetch, &mut first)?;
+            if u16::from_le_bytes(first) >= 0xe800 {
+                address = pc.wrapping_add(2);
+                result = fetch(address)?;
+            }
+        }
+        let status = result
             .err()
             .ok_or("Prefetch abort is not explained by the architectural page tables")?;
-        (pc, status, Access::Fetch)
+        (address, status, Access::Fetch)
     } else {
         let mmu = Mmu::read(
             |crn, crm, opc2| c.cp(core, crn, crm, 0, opc2).map(|v| v as u32),
@@ -352,5 +365,9 @@ pub fn enter_reported(
     write(arm::CPSR, new)?;
     write(arm::SPSR, old)?;
     write(arm::CORE[14], pc.wrapping_add(return_offset))?;
-    write(Register::Pc, base + offset)
+    // A PC write selects the state from bit 0, so name the handler's state.
+    write(
+        Register::Pc,
+        (base + offset) | (super::handler_thumb(sctlr) >> 5),
+    )
 }

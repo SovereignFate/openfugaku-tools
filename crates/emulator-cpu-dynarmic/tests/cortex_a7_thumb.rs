@@ -812,7 +812,8 @@ fn refuses(instruction: [u16; 2], [mode, base, status]: [u32; 3], thumb: bool, r
         .unwrap();
     put(&cpu, arm::CPSR, 0x1c0 | mode | u32::from(thumb) << 5);
     put(&cpu, arm::CORE[4], base);
-    put(&cpu, Register::Pc, CODE);
+    // A PC write selects the state from bit 0.
+    put(&cpu, Register::Pc, CODE | u32::from(thumb));
     let before = (registers(&cpu), get(&cpu, arm::CPSR));
     let error = cpu
         .run(Run {
@@ -1280,7 +1281,8 @@ fn a_data_abort_inside_a_thumb_block_leaves_what_a_stepped_run_leaves() {
                 0xffff_fffeu32.wrapping_add(lead as u32),
                 "{case}"
             );
-            assert_eq!(state.progress, Some(2 + lead as u64), "{case}");
+            // The faulting data access has an entry even though it does not retire.
+            assert_eq!(state.progress, Some(3 + lead as u64), "{case}");
             assert_eq!(more[1], 0x10_0000, "DFAR of {case}");
             // One data abort, and the Supervisor stack pointer as it was.
             assert_eq!(more[more.len() - 2..], [1, 0], "{case}");
@@ -2004,7 +2006,8 @@ impl Bench {
             put(cpu, arm::CORE[register], value);
         }
         put(cpu, arm::CPSR, status);
-        put(cpu, Register::Pc, CODE);
+        // A PC write selects the state from bit 0.
+        put(cpu, Register::Pc, CODE | status >> 5 & 1);
         let exit = match advance(cpu, instructions) {
             Ok(_) => "ran".into(),
             Err(error) => error,

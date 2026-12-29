@@ -1005,3 +1005,342 @@ fn quiet_turns_match_full_boundaries_through_wakes_watches_and_restore() {
         assert_eq!(run(false), run(true), "{engine}");
     }
 }
+
+#[cfg(all(
+    feature = "dynarmic",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod spent_budget {
+    use super::*;
+
+    const TARGET: u64 = 0x200000;
+    const BX: u32 = 0xe12f_ff11; // bx r1
+    const RETURN: u32 = 0xe1b0_f00e; // movs pc,lr
+    const UNMASK_IRQ: u32 = 0xf108_0080; // cpsie i
+    const LOAD: u32 = 0xe591_3000; // ldr r3,[r1]
+    const PAGE_END: u32 = 0x001f_fff8;
+
+    #[derive(Debug, PartialEq)]
+    struct Turn {
+        regs: [u64; 16],
+        cpsr: u64,
+        spsr: Option<u64>,
+        ifsr: u64,
+        ifar: u64,
+        entries: fujimod_emulator_cpu::armv7a::Entries,
+        instructions: u64,
+        ticks: u64,
+    }
+
+    fn fixture(
+        engine: &str,
+        start: u32,
+        last: u32,
+        target: u64,
+        mode: u32,
+        descriptor: u32,
+    ) -> Board {
+        let program = Program {
+            cpsr: mode,
+            r1: target as u32,
+            words: &[COUNT, last],
+        };
+        // Map the last page of section one for fall-through. Section two
+        // either faults in the walker or leads to absent host memory.
+        let layout = Layout {
+            ram: TARGET,
+            mappings: json!([
+                {"core":0,"address":0,"physical":0,"size":0x8000,"permissions":7},
+                {"core":0,"address":0x1ff000,"physical":0x1ff000,"size":4096,"permissions":7}
+            ]),
+            decoders: json!([]),
+            starts: vec![start.into()],
+            images: vec![
+                (0x4000, vec![0xc02, 0x100c02, descriptor]),
+                (PAGE_END.into(), vec![COUNT, last]),
+                (0xc, vec![COUNT, 0xeaff_fffd]),
+            ],
+        };
+        let b = board_in(engine, &[program], &[], &layout);
+        if last == UNMASK_IRQ {
+            b.state
+                .borrow_mut()
+                .interrupts
+                .as_mut()
+                .unwrap()
+                .access(0, DISTRIBUTOR + 0xf00, 4, Some(SGI_TO_SELF.into()))
+                .unwrap()
+                .unwrap();
+        }
+        let cpu = b.cpu(0).unwrap();
+        if last == RETURN {
+            set(cpu, arm::CORE[14], target).unwrap();
+            set(cpu, arm::SPSR, 0xd0).unwrap();
+        }
+        for (crn, value) in [(2, 0x4000), (3, 1), (1, 0x0080_0001)] {
+            cpu.coprocessor(cp(0, crn, 0, 0), Some(value)).unwrap();
+        }
+        b
+    }
+
+    fn run(
+        engine: &str,
+        start: u32,
+        last: u32,
+        target: u64,
+        mode: u32,
+        descriptor: u32,
+    ) -> [Turn; 2] {
+        let mut b = fixture(engine, start, last, target, mode, descriptor);
+        if last == LOAD {
+            b.coprocessor(0, cp(0, 12, 0, 0), Some(TARGET)).unwrap();
+        }
+        [0, 1].map(|turn| {
+            if last == LOAD {
+                // Neither vector can execute. Stop at each engine exit instead
+                // of asking the scheduler to retry until an instruction runs.
+                let cpu = b.cpu(0).unwrap();
+                let begin = if turn == 0 {
+                    start.into()
+                } else {
+                    register(&b, 0, Register::Pc)
+                };
+                b.state.borrow_mut().accounted[0] = 0;
+                cpu.set_loop_window(true).unwrap();
+                let exit = cpu
+                    .run(fujimod_emulator_cpu::Run {
+                        begin,
+                        until: None,
+                        watchdog_us: 0,
+                        instructions: Some(2),
+                    })
+                    .unwrap();
+                assert!(matches!(exit, fujimod_emulator_cpu::Exit::Stopped));
+                b.state.borrow_mut().sync(cpu, 0).unwrap();
+            } else {
+                b.run_for_instructions(2, 2).unwrap();
+            }
+            if last == UNMASK_IRQ && turn == 0 {
+                assert!(b.state.borrow().pins[0].0, "{engine}");
+            }
+            snapshot(&b)
+        })
+    }
+
+    fn snapshot(b: &Board) -> Turn {
+        Turn {
+            regs: arm::CORE.map(|r| register(b, 0, r)),
+            cpsr: register(b, 0, arm::CPSR),
+            spsr: (register(b, 0, arm::CPSR) & 31 != 0x10).then(|| register(b, 0, arm::SPSR)),
+            ifsr: b.coprocessor(0, cp(0, 5, 0, 1), None).unwrap(),
+            ifar: b.coprocessor(0, cp(0, 6, 0, 2), None).unwrap(),
+            entries: b.armv7a_exception_entries(0).unwrap(),
+            instructions: b.instruction_counts()[0],
+            ticks: b.now(),
+        }
+    }
+    fn compare(start: u32, last: u32, target: u64, mode: u32, descriptor: u32) {
+        let reference = run("unicorn", start, last, target, mode, descriptor);
+        let actual = run("dynarmic", start, last, target, mode, descriptor);
+        let [first, next] = &reference;
+        assert_eq!((first.instructions, first.ticks), (2, 2));
+        assert_eq!(first.entries.irq, 0);
+        assert_eq!(first.cpsr, 0x1d7);
+        if last == LOAD {
+            assert_eq!(
+                (first.regs[15], first.entries.data_abort),
+                (TARGET + 0x10, 1)
+            );
+            assert_eq!(first.entries.prefetch_abort, 0);
+            assert_eq!(
+                (next.instructions, next.ticks, next.ifar),
+                (2, 2, TARGET + 0x10)
+            );
+        } else {
+            assert_eq!(
+                (first.regs[15], first.ifar, first.entries.prefetch_abort),
+                (0xc, target & !1, 1)
+            );
+            assert_eq!((next.instructions, next.ticks), (4, 4));
+        }
+        assert_eq!(next.entries.prefetch_abort, 1);
+        assert_eq!(actual, reference);
+    }
+
+    #[test]
+    fn translation() {
+        compare(0x1000, BX, TARGET, 0xd3, 0);
+    }
+
+    #[test]
+    fn thumb_target() {
+        compare(0x1000, BX, TARGET + 3, 0xd3, 0);
+    }
+
+    #[test]
+    fn user_permission() {
+        compare(0x1000, BX, TARGET, 0xd0, 0x200402);
+    }
+
+    #[test]
+    fn privileged_xn() {
+        compare(0x1000, BX, TARGET, 0xd3, 0x200c12);
+    }
+
+    #[test]
+    fn domain() {
+        compare(0x1000, BX, TARGET, 0xd3, 0x200c22);
+    }
+
+    #[test]
+    fn page_end() {
+        compare(PAGE_END, COUNT, TARGET, 0xd3, 0);
+    }
+
+    #[test]
+    fn exception_return() {
+        compare(0x1000, RETURN, TARGET, 0xd3, 0x200402);
+    }
+
+    #[test]
+    fn data_vector() {
+        compare(0x1000, LOAD, TARGET, 0xd3, 0);
+    }
+
+    #[test]
+    fn pending_irq() {
+        compare(PAGE_END, UNMASK_IRQ, TARGET, 0xd3, 0);
+    }
+
+    #[test]
+    fn host_memory_missing_after_successful_translation() {
+        for engine in ["unicorn", "dynarmic"] {
+            let mut b = fixture(engine, 0x1000, BX, TARGET, 0xd3, 0x200c02);
+            let error = b.run_for_instructions(2, 2).unwrap_err();
+            assert!(
+                error.starts_with("CPU0:") && error.to_lowercase().contains("fetch"),
+                "{engine}: {error}"
+            );
+            assert_eq!(register(&b, 0, Register::Pc), TARGET);
+            assert_eq!(b.armv7a_exception_entries(0).unwrap().prefetch_abort, 0);
+            assert_eq!((b.instruction_counts(), b.now()), (vec![2], 2));
+        }
+    }
+
+    // Stop at the second engine exit, even for a sleeping core. This lets
+    // us inspect the exception before the scheduler runs its handler.
+    fn between_turns(engine: &str, word: u32, thumb: bool, irq: bool) -> [Turn; 2] {
+        let narrow = thumb && word >> 16 == 0;
+        let start = TARGET as u32 - if narrow { 2 } else { 4 };
+        let last = if narrow { word << 16 } else { word };
+        let mut b = fixture(engine, start, last, TARGET, IRQS_ON, 0);
+        if thumb {
+            set(b.cpu(0).unwrap(), arm::CPSR, (IRQS_ON | 32).into()).unwrap();
+        }
+        if thumb {
+            let cpu = b.cpu(0).unwrap();
+            let exit = cpu.run(fujimod_emulator_cpu::Run {
+                begin: u64::from(start | 1),
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(1),
+            });
+            // Unicorn reports Thumb WFE as invalid after advancing the PC.
+            // Check that known exit separately and compare both full states,
+            // including the next run's exception, even for these encodings.
+            if engine == "unicorn" && matches!(word, 0xbf20 | 0x8002_f3af) {
+                assert!(matches!(
+                    exit,
+                    Err(fujimod_emulator_cpu::ExecutionError::InvalidInstruction(_))
+                ));
+            } else {
+                exit.unwrap();
+            }
+            b.state.borrow_mut().sync(cpu, 0).unwrap();
+        } else {
+            b.run_for_instructions(1, 1).unwrap();
+        }
+        let first = snapshot(&b);
+        let cpu = b.cpu(0).unwrap();
+        cpu.set_interrupt(fujimod_emulator_cpu::Interrupt::Irq, irq)
+            .unwrap();
+        cpu.set_loop_window(false).unwrap();
+        b.state.borrow_mut().accounted[0] = 0;
+        cpu.run(fujimod_emulator_cpu::Run {
+            begin: first.regs[15] | ((first.cpsr >> 5) & 1),
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(1),
+        })
+        .unwrap();
+        b.state.borrow_mut().sync(cpu, 0).unwrap();
+        [first, snapshot(&b)]
+    }
+
+    #[test]
+    fn irq_between_turns() {
+        for (word, thumb, fetched) in [
+            (WFI, false, false),
+            (WFE, false, false),
+            (0xf57f_f01f, false, false), // clrex
+            (0xe192_6f9f, false, false), // ldrex r6,[r2]
+            (0x1192_6f9f, false, false), // ldrexne
+            (0xe182_5f96, false, false), // strex r5,r6,[r2]
+            (0x0e9f_6f10, false, false), // mrceq CBAR, skipped
+            (0x1e9f_6f10, false, false), // mrcne CBAR, taken
+            (0xbf30, true, false),       // wfi
+            (0xbf20, true, false),       // wfe
+            (0x8003_f3af, true, false),  // wfi.w
+            (0x8002_f3af, true, false),  // wfe.w
+            // Unicorn executes Thumb exclusives itself and reaches the
+            // next block before the owner gets control back.
+            (0x8f2f_f3bf, true, true), // clrex
+            (0x6f00_e852, true, true), // ldrex
+            (0x6500_e842, true, true), // strex
+        ] {
+            for irq in [false, true] {
+                let reference = between_turns("unicorn", word, thumb, irq);
+                let actual = between_turns("dynarmic", word, thumb, irq);
+                assert_eq!(actual, reference, "{word:x} irq={irq}");
+                let [first, next] = reference;
+                assert_eq!(first.regs[15], if fetched { 12 } else { TARGET });
+                assert_eq!(first.entries.prefetch_abort, u64::from(fetched));
+                let delivered = irq && !fetched;
+                assert_eq!(next.entries.irq, u64::from(delivered));
+                assert_eq!(next.entries.prefetch_abort, u64::from(!delivered));
+                assert_eq!(next.regs[14], TARGET + 4);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_thumb_fetch_across_page() {
+        for engine in ["unicorn", "dynarmic"] {
+            let mut b = fixture(engine, 0x1000, BX, TARGET - 1, IRQS_MASKED, 0);
+            b.write_physical(TARGET - 2, &0xf000u16.to_le_bytes())
+                .unwrap();
+            b.run_for_instructions(2, 2).unwrap();
+            let turn = snapshot(&b);
+            assert_eq!(
+                (turn.regs[15], turn.regs[14], turn.ifar),
+                (12, TARGET + 2, TARGET)
+            );
+            assert_eq!(turn.entries.prefetch_abort, 1);
+        }
+    }
+
+    #[test]
+    fn owned_exclusive_defers_guest_fault() {
+        for engine in ["unicorn", "dynarmic"] {
+            let mut b = fixture(engine, PAGE_END, 0xe192_6f9f, TARGET, 0xd3, 0); // ldrex r6,[r2]
+            b.run_for_instructions(2, 2).unwrap();
+            assert_eq!(register(&b, 0, Register::Pc), TARGET);
+            assert_eq!(b.armv7a_exception_entries(0).unwrap().prefetch_abort, 0);
+            b.run_for_instructions(2, 2).unwrap();
+            assert_eq!(register(&b, 0, Register::Pc), 0xc);
+            assert_eq!(b.armv7a_exception_entries(0).unwrap().prefetch_abort, 1);
+            assert_eq!((b.instruction_counts(), b.now()), (vec![4], 4));
+        }
+    }
+}

@@ -91,7 +91,7 @@ pub struct DynarmicCallbacks {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DynarmicMemoryControl {
     pub sctlr: u32,
     pub ttbr0: u32,
