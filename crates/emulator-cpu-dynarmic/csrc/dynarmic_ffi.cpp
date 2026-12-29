@@ -499,6 +499,12 @@ struct DynarmicInstance {
     bool observe_stores = false;
     bool guard_transfer_pending = false;
     uint32_t translation_context = 0;
+    // A7 native blocks cannot write CP15 or switch privilege. Single
+    // steps can do both (including direct MCR/MCRR writes into regs).
+    // The other writers are setters and snapshot restore on this thread.
+    bool control_changed = true;
+    // Blocks of the current descriptors hold one A32 instruction each.
+    bool single_blocks = false;
     uint32_t exclusive_result = 0;
     bool exclusive_replay = false;
     bool owner_exclusives = false;
@@ -741,6 +747,15 @@ constexpr uint32_t max_thumb_block_instructions = 24;
 // A block's slow paths follow it. An AArch64 host branches to them with a 32 KiB
 // range, which a run of 512 memory accesses exceeds.
 constexpr uint32_t max_arm_block_instructions = 256;
+// The translation context is five bits of every location descriptor. The
+// host numbers its contexts below this bit, which marks descriptors whose
+// A32 blocks end after one instruction: such a block fits any budget.
+constexpr uint32_t single_blocks_context = 16;
+
+static void ApplyTranslationContext(DynarmicInstance* inst) {
+    inst->jit->SetTranslationContext(
+        inst->translation_context | (inst->single_blocks ? single_blocks_context : 0u));
+}
 std::optional<Dynarmic::IR::A32CountedShift> UserCallbacksImpl::MatchCountedShift(VAddr pc, uint32_t first) {
     using Dynarmic::IR::A32CountedShift;
     constexpr uint32_t bytes = A32CountedShift::instruction_count * 4;
@@ -918,8 +933,11 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         return true;
     }
     if (entry) compiled_multiple_transfer = false;
+    // The descriptor, not the instance, says how this block is cut: it is
+    // what the block is cached and linked under.
+    const bool single = ((ir.block.Location().Value() >> 35) & single_blocks_context) != 0;
     const auto word = thumb ? std::nullopt : ReadCheckedCode(pc);
-    if (word && instance->loop_acceleration) {
+    if (word && instance->loop_acceleration && !single) {
         if (auto counted_shift = MatchCountedShift(pc, *word)) {
             if (!entry) {
                 // Give the loop its own entry even when ordinary execution
@@ -962,7 +980,7 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         }
     }
     if (!entry) {
-        if (pc - start.PC() < max_arm_block_instructions * 4) {
+        if (!single && pc - start.PC() < max_arm_block_instructions * 4) {
             if (kind == 1) return consume_word();
             if (kind == 2 && !compiled_multiple_transfer
                 && (*word & (1 << 21)) == 0
@@ -1345,7 +1363,7 @@ void dynarmic_set_check_cycle_budget(DynarmicInstance* inst, bool enabled) {
     inst->jit->SetCpsr(cpsr);
     inst->jit->SetFpscr(fpscr);
 #if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
-    inst->jit->SetTranslationContext(inst->translation_context);
+    ApplyTranslationContext(inst);
     inst->jit->ObserveStores(inst->observe_stores);
     inst->jit->SetStoreGuard(inst->store_guard);
 #endif
@@ -1359,7 +1377,14 @@ void dynarmic_destroy(DynarmicInstance* inst) {
 
 void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value) {
     inst->translation_context = value;
-    inst->jit->SetTranslationContext(value);
+    ApplyTranslationContext(inst);
+}
+
+void dynarmic_set_single_blocks(DynarmicInstance* inst, bool enabled) {
+    if (inst->single_blocks != enabled) {
+        inst->single_blocks = enabled;
+        ApplyTranslationContext(inst);
+    }
 }
 
 void dynarmic_set_native_loop_acceleration(DynarmicInstance* inst, bool enabled) {
@@ -1408,6 +1433,7 @@ void dynarmic_write_loop_state(DynarmicInstance* inst, const uint32_t* values, u
     auto& registers = inst->jit->Regs();
     std::memcpy(registers.data(), values, 15 * sizeof(uint32_t));
     if (flags_changed) {
+        inst->control_changed = true;
         inst->jit->SetCpsr(cpsr);
     }
 }
@@ -1422,6 +1448,7 @@ void dynarmic_read_snapshot(DynarmicInstance* inst, uint32_t* ext_regs, uint32_t
 
 void dynarmic_write_snapshot(DynarmicInstance* inst, const uint32_t* ext_regs, const uint32_t* cp15, const uint32_t* cache_ids) {
     auto& vectors = inst->jit->ExtRegs();
+    inst->control_changed = true;
     auto& system = *inst->cp15_impl;
     std::memcpy(vectors.data(), ext_regs, vectors.size() * sizeof(uint32_t));
     std::memcpy(system.regs.data(), cp15, system.regs.size() * sizeof(uint32_t));
@@ -1561,6 +1588,7 @@ DynarmicExitReason dynarmic_step(DynarmicInstance* inst, uint64_t* executed) {
     inst->callbacks_impl->ResetTicks(1);
     inst->stop_requested.store(false, std::memory_order_relaxed);
     inst->jit->ClearHalt(Dynarmic::HaltReason::UserDefined1 | Dynarmic::HaltReason::UserDefined2 | Dynarmic::HaltReason::MemoryAbort);
+    inst->control_changed = true;
     inst->jit->Step();
     *executed = inst->callbacks_impl->ExecutedTicks();
     if (inst->stop_requested.load(std::memory_order_relaxed)) {
@@ -1575,6 +1603,12 @@ void dynarmic_halt_after_access(DynarmicInstance* inst) {
 
 void dynarmic_abort_access(DynarmicInstance* inst) {
     inst->jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+}
+
+bool dynarmic_take_control_change(DynarmicInstance* inst) {
+    const bool changed = inst->control_changed;
+    inst->control_changed = false;
+    return changed;
 }
 
 void dynarmic_memory_control(DynarmicInstance* inst, DynarmicMemoryControl* control) {
@@ -1624,6 +1658,16 @@ void dynarmic_invalidate_cache(DynarmicInstance* inst, uint32_t vaddr, size_t le
     }
 }
 
+DynarmicReplayState dynarmic_replay_state(DynarmicInstance* inst) {
+    return {inst->jit->Regs()[15], inst->jit->Cpsr()};
+}
+
+void dynarmic_finish_load(DynarmicInstance* inst, uint32_t reg, uint32_t value, uint32_t next) {
+    auto& regs = inst->jit->Regs();
+    regs[reg] = value;
+    regs[15] = next;
+}
+
 uint32_t dynarmic_get_reg(DynarmicInstance* inst, uint32_t reg) {
     if (!inst || reg > 15) return 0;
     return inst->jit->Regs()[reg];
@@ -1649,6 +1693,7 @@ uint32_t dynarmic_get_cpsr(DynarmicInstance* inst) {
 
 void dynarmic_set_cpsr(DynarmicInstance* inst, uint32_t val) {
     if (inst) {
+        inst->control_changed = true;
         inst->jit->SetCpsr(val);
     }
 }
@@ -1665,6 +1710,7 @@ void dynarmic_set_fpscr(DynarmicInstance* inst, uint32_t val) {
 
 void dynarmic_set_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2, uint32_t val) {
     if (inst && inst->cp15_impl) {
+        inst->control_changed = true;
         inst->cp15_impl->Write(opc1, crn, crm, opc2, val);
     }
 }

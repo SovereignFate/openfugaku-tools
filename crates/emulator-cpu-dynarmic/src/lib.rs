@@ -334,6 +334,82 @@ extern "C" fn batch_instruction(word: u32) -> u32 {
     }
 }
 
+/// An A32 word the step path hands to the JIT whatever the processor state:
+/// none of the host's own instruction handlers (unprivileged transfers, loop
+/// proofs, exclusives, hints, coprocessor and status operations, VFP access)
+/// decodes it, and it ends no block. This under-approximates on purpose: a
+/// word left out only takes the full sequence of checks.
+/// `plain_words_reach_no_host_handler` holds it to every one of them.
+fn plain_step_word(word: u32) -> bool {
+    if word >> 28 == 15 {
+        return false;
+    }
+    let indexed = word & (1 << 24) != 0;
+    let writeback = word & (1 << 21) != 0;
+    let flags_into_pc = word & (1 << 20) != 0 && (word >> 12) & 15 == 15;
+    match (word >> 25) & 7 {
+        0 if word & 0x0190_0000 == 0x0100_0000 => {
+            // The miscellaneous space holds MRS, MSR and the like: only BX
+            // and BLX by register are plain.
+            word & 0x0fff_ffd0 == 0x012f_ff10
+        }
+        0 if word & 0x90 == 0x90 => {
+            if word & 0x60 == 0 {
+                // Multiplies; not SWP or the exclusives.
+                !indexed
+            } else {
+                // Halfword, signed and doubleword transfers; not the
+                // unprivileged forms.
+                indexed || !writeback
+            }
+        }
+        // MOVW and MOVT; not MSR or the hints.
+        1 if word & 0x0190_0000 == 0x0100_0000 => !writeback,
+        // Data processing; not an exception return.
+        0 | 1 => !flags_into_pc,
+        2 => indexed || !writeback,
+        3 => word & 0x10 == 0 && (indexed || !writeback),
+        // Multiple transfers of the current bank.
+        4 => word & (1 << 22) == 0,
+        // Branches; a backward B may close a loop a proof can advance.
+        5 => word & 0x0f80_0000 != 0x0a80_0000,
+        _ => false,
+    }
+}
+
+/// Every decoder the step path consults before the JIT, as one predicate over
+/// the word alone: `plain_step_word` must imply it.
+#[cfg(any(test, debug_assertions))]
+fn plain_word_reaches_no_decoder(word: u32) -> bool {
+    word >> 28 != 15
+        && !unprivileged_transfer_word(word)
+        && !fujimod_emulator_cpu::armv7r::pmu::poll::ClockPoll::is_read(word)
+        // A backward B: the loop proofs.
+        && word & 0x0f80_0000 != 0x0a80_0000
+        && !armv7a::exclusive_instruction(word)
+        // WFE, WFI and SEV.
+        && !matches!(word & 0x0fff_ffff, 0x0320_f002..=0x0320_f004)
+        // Every coprocessor encoding: the PMU, the framework registers, the
+        // R-profile and cache operations, FPEXC, and those nothing answers.
+        && word & 0x0c00_0000 != 0x0c00_0000
+        && !armv7a::framework_instruction(word)
+        && !armv7a::mpidr_read(word)
+        && !armv7a::cbar_read(word)
+        && !armv7a::data_cache_set_way(word)
+        && armv7a::stage1_address_translation(word).is_none()
+        && !coprocessor_unanswered(word, false)
+        && !coprocessor_unanswered(word, true)
+        && !armv7a::is_vfp_instruction(word)
+        && !armv7a::block_boundary(word)
+        // MRS, MSR, an ALU exception return and a user-bank or
+        // exception-return multiple transfer: `Core::status_operation`.
+        && word & 0x0fbf_0fff != 0x010f_0000
+        && word & 0x0fb0_fff0 != 0x0120_f000
+        && word & 0x0fb0_f000 != 0x0320_f000
+        && !(word & 0x0c10_f000 == 0x0010_f000 && (word & (1 << 25) != 0 || word & 0x90 != 0x90))
+        && word & 0x0e40_0000 != 0x0840_0000
+}
+
 fn unprivileged_transfer_word(word: u32) -> bool {
     let body = word & 0x0fff_ffff;
     let single = body & 0x0c00_0000 == 0x0400_0000;
@@ -364,9 +440,13 @@ enum GuardedTransfer {
 const NATIVE_PAGES_PER_ACCESS: usize = 64;
 const NATIVE_SECTIONS_PER_ACCESS: usize = 32;
 const NATIVE_SECTION_SHIFT: u32 = 20;
-/// A native run that leaves at most this many entries of its budget, because
-/// the next block does not fit, steps them. A block holds at most 24.
+/// When single-instruction blocks are unavailable, step up to this many
+/// remaining entries without retrying a native batch. Thumb blocks hold at most 24.
 const NATIVE_TAIL_STEPS: u64 = 32;
+/// Translation contexts a core numbers before it recycles them. The engine
+/// keys translated code by five bits, of which the top one marks the blocks
+/// of one instruction that end a budget (`dynarmic_set_single_blocks`).
+const TRANSLATION_CONTEXTS: usize = 16;
 
 type TableDescriptors = [Option<(*const [u8; 4], u32)>; 2];
 
@@ -402,6 +482,7 @@ enum NativeAccess {
 }
 
 impl NativePage {
+    #[inline]
     fn prepare(self, offset: usize, len: usize, access: Access) -> Option<NativeAccess> {
         let physical = self.physical_page + offset as u64;
         let mapped_offset = usize::try_from(physical.checked_sub(self.mapped_base)?).ok()?;
@@ -606,10 +687,9 @@ struct CoreShared {
     thumb_stepping: Cell<bool>,
     /// Instruction observers run before effects but count their entry while active.
     observing_entry: Cell<bool>,
-    /// `watched_pcs` of the current observers, rebuilt after a hook change.
-    watched: RefCell<Option<Option<std::sync::Arc<[u32]>>>>,
-    /// The watched set last given to the JIT.
-    watched_installed: RefCell<Option<std::sync::Arc<[u32]>>>,
+    /// None after a hook change. A cached inner None requires stepping;
+    /// otherwise the vector is exactly the set copied into the JIT.
+    watched: RefCell<Option<Option<Vec<u32>>>>,
     rprofile: Option<rprofile::Profile>,
     exclusive: RefCell<Option<BoardExclusive>>,
     /// SEVs the board lets this engine complete (`armv7a::SendEvents`).
@@ -625,6 +705,21 @@ struct CoreShared {
     inlined_exclusives: Cell<u64>,
     #[cfg(test)]
     native_attempts: Cell<u64>,
+    /// Thumb instructions that took the step path.
+    #[cfg(test)]
+    thumb_steps: Cell<u64>,
+    /// The engine cuts A32 blocks after one instruction: the rest of the
+    /// current run's budget is shorter than the ordinary block at its PC.
+    single_blocks: Cell<bool>,
+    /// Stepped A32 instructions that skipped the host's handlers.
+    #[cfg(test)]
+    plain_steps: Cell<u64>,
+    /// Every step consults every handler, as a reference for plain steps.
+    #[cfg(test)]
+    full_steps_only: Cell<bool>,
+    /// Runs that ended their budget in blocks of one instruction.
+    #[cfg(test)]
+    single_block_tails: Cell<u64>,
     mappings: RefCell<BTreeMap<u64, Mapping>>,
     last_mapping: Cell<Option<(u64, Mapping)>>,
     code_tracker: CodeTracker,
@@ -962,19 +1057,28 @@ impl CoreShared {
         }
     }
 
+    /// The JIT copies this list. Only installing or removing hooks changes
+    /// it, and both discard the cached decision. Hold no borrow over a run,
+    /// since an observer can change hooks while handling an entry.
+    fn prepare_watches(&self) -> bool {
+        if let Some(cached) = &*self.watched.borrow() {
+            return cached.is_some();
+        }
+        let pcs = self.collect_watched_pcs();
+        if let Some(entries) = &pcs {
+            unsafe {
+                ffi::dynarmic_set_watched_pcs(self.inst.get(), entries.as_ptr(), entries.len())
+            };
+        }
+        let allow_batch = pcs.is_some();
+        *self.watched.borrow_mut() = Some(pcs);
+        allow_batch
+    }
+
     /// The addresses of every observer when all of them watch a few
     /// instruction entries: native blocks exit before those, and the step
     /// path observes them. None when an observer needs every instruction or
     /// memory access.
-    fn watched_pcs(&self) -> Option<std::sync::Arc<[u32]>> {
-        if let Some(cached) = &*self.watched.borrow() {
-            return cached.clone();
-        }
-        let pcs = self.collect_watched_pcs().map(std::sync::Arc::from);
-        *self.watched.borrow_mut() = Some(pcs.clone());
-        pcs
-    }
-
     fn collect_watched_pcs(&self) -> Option<Vec<u32>> {
         const MAX_WATCHED: usize = 16384;
         let mut pcs = Vec::new();
@@ -1148,6 +1252,13 @@ impl CoreShared {
                 .map(|result| result.map(|physical| physical + u64::from(address - begin)));
         }
         self.walk_descriptors(address, 1, access, descriptor)
+    }
+
+    /// Have the engine cut A32 blocks after one instruction, or not.
+    fn set_single_blocks(&self, enabled: bool) {
+        if self.single_blocks.replace(enabled) != enabled {
+            unsafe { ffi::dynarmic_set_single_blocks(self.inst.get(), enabled) };
+        }
     }
 
     fn read_memory_control(&self) -> ffi::DynarmicMemoryControl {
@@ -1363,7 +1474,25 @@ impl CoreShared {
         unsafe { ffi::dynarmic_clear_cache(self.inst.get()) };
     }
 
+    /// Bring translated code and inline pages up to date before the next
+    /// instruction. Almost every call finds nothing to do: no context to
+    /// read, no reported write and no host mapping to make.
+    #[inline]
     fn flush_changed_code(&self, read_context: bool) {
+        if read_context || self.flush_is_due() {
+            self.flush_changed_code_now(read_context);
+        }
+    }
+
+    /// Whether [`Self::flush_changed_code_now`] would do anything without a
+    /// context to read.
+    #[inline]
+    fn flush_is_due(&self) -> bool {
+        self.invalidations.borrow().pending()
+            || (self.fastmem_allowed.get() && !self.fastmem_populated.get())
+    }
+
+    fn flush_changed_code_now(&self, read_context: bool) {
         let mut recycle_contexts = false;
         if read_context {
             let mut control = self.read_memory_control();
@@ -1415,7 +1544,7 @@ impl CoreShared {
                             .iter()
                             .position(|c| *c == context)
                             .unwrap_or_else(|| {
-                                if contexts.len() == 32 {
+                                if contexts.len() == TRANSLATION_CONTEXTS {
                                     contexts.clear();
                                     recycle_contexts = true;
                                 }
@@ -2368,7 +2497,58 @@ impl CoreShared {
         Some((physical, descriptors))
     }
 
+    /// The RAM word behind `address` where [`Self::native_page`] would answer
+    /// a fetch from a page it already holds: the same entries in the same
+    /// order under the same checks (generation, both live descriptor words,
+    /// mapping bounds and execute permission), read in place instead of
+    /// copied out. `None` leaves the fetch to `native_page`, which alone
+    /// fills and promotes entries.
+    #[inline]
+    fn kept_fetch_word(&self, address: u32) -> Option<*const [u8; 4]> {
+        const FETCH: usize = 2;
+        let page = address >> 12;
+        let offset = (address & 4095) as usize;
+        if offset > 4096 - 4 {
+            return None;
+        }
+        let generation = self.native_generation.get();
+        let held = |cell: &Cell<Option<NativePage>>, flat: bool| {
+            // SAFETY: nothing writes the cell while this reference lives.
+            let cached = unsafe { &*cell.as_ptr() }.as_ref()?;
+            if cached.page != page || cached.generation != generation {
+                return None;
+            }
+            if !flat {
+                // `native_page` promotes a page behind no descriptor.
+                if cached.descriptors == [None; 2] {
+                    return None;
+                }
+                for (pointer, value) in cached.descriptors.into_iter().flatten() {
+                    if u32::from_le_bytes(self.load_ram_word(pointer)) != value {
+                        return None;
+                    }
+                }
+            }
+            match cached.prepare(offset, 4, Access::Fetch)? {
+                NativeAccess::Ram(pointer, _) => Some(pointer.cast_const().cast()),
+                NativeAccess::Mmio(_) => None,
+            }
+        };
+        if let Some(pointer) = held(&self.recent_ram[FETCH], true) {
+            return Some(pointer);
+        }
+        let index = (page ^ (page >> 4) ^ (page >> 8)) as usize & (NATIVE_PAGES_PER_ACCESS - 1);
+        held(&self.native_pages[FETCH][index], false)
+    }
+
     fn fetch_with_cached_page(&self, address: u32) -> Result<Result<u32, u32>, String> {
+        if let Some(pointer) = self.kept_fetch_word(address) {
+            return Ok(Ok(u32::from_le_bytes(self.load_ram_word(pointer))));
+        }
+        self.fetch_page_miss(address)
+    }
+
+    fn fetch_page_miss(&self, address: u32) -> Result<Result<u32, u32>, String> {
         if let Some(NativeAccess::Ram(pointer, _)) = self.native_access(address, 4, Access::Fetch) {
             Ok(Ok(u32::from_le_bytes(self.load_ram_word(pointer.cast()))))
         } else {
@@ -3263,7 +3443,6 @@ impl Core {
             thumb_stepping: Cell::new(false),
             observing_entry: Cell::new(false),
             watched: RefCell::new(None),
-            watched_installed: RefCell::new(None),
             rprofile: profile.map(rprofile::Profile::new).transpose()?,
             exclusive: RefCell::new(None),
             send_events: RefCell::new(None),
@@ -3278,6 +3457,15 @@ impl Core {
             inlined_exclusives: Cell::new(0),
             #[cfg(test)]
             native_attempts: Cell::new(0),
+            #[cfg(test)]
+            thumb_steps: Cell::new(0),
+            single_blocks: Cell::new(false),
+            #[cfg(test)]
+            plain_steps: Cell::new(0),
+            #[cfg(test)]
+            full_steps_only: Cell::new(false),
+            #[cfg(test)]
+            single_block_tails: Cell::new(0),
             mappings: RefCell::new(BTreeMap::new()),
             last_mapping: Cell::new(None),
             invalidations: RefCell::new(code_tracker.subscribe()),
@@ -3675,7 +3863,7 @@ impl Core {
 
     fn complete_mmio(
         &self,
-        pc: u32,
+        state: ffi::DynarmicReplayState,
         word: u32,
         address: u32,
         prepared: Option<PreparedMmio>,
@@ -3683,10 +3871,7 @@ impl Core {
         // Native execution intercepted an actual single transfer before
         // any effects. Only forms without writeback or a PC write can finish here.
         let register = (word >> 12) & 15;
-        if word & 0x0d20_0000 != 0x0500_0000
-            || register == 15
-            || unsafe { ffi::dynarmic_get_cpsr(self.inst) } & (1 << 9) != 0
-        {
+        if word & 0x0d20_0000 != 0x0500_0000 || register == 15 || state.cpsr & (1 << 9) != 0 {
             return false;
         }
         let width = if word & (1 << 22) == 0 { 4 } else { 1 };
@@ -3714,18 +3899,20 @@ impl Core {
         }
         self.shared.device_accessed.set(true);
         self.tightened.set(false);
+        let next = state.pc.wrapping_add(4);
+        let mask = if width == 1 { 0xff } else { u32::MAX };
         if read {
             let value = unsafe { (callbacks.read)(offset, width as u32, callbacks.data) };
-            let mask = if width == 1 { 0xff } else { u32::MAX };
             unsafe {
-                ffi::dynarmic_set_reg(self.inst, register, value as u32 & mask);
+                // The four-bit destination was checked above. Commit both
+                // registers only after the device has seen the old PC.
+                ffi::dynarmic_finish_load(self.inst, register, value as u32 & mask, next);
             }
         } else {
-            let mask = if width == 1 { 0xff } else { u32::MAX };
             let value = unsafe { ffi::dynarmic_get_reg(self.inst, register) } & mask;
             unsafe { (callbacks.write)(offset, width as u32, u64::from(value), callbacks.data) };
+            unsafe { ffi::dynarmic_set_reg(self.inst, 15, next) };
         }
-        unsafe { ffi::dynarmic_set_reg(self.inst, 15, pc.wrapping_add(4)) };
         self.last_progress.set(self.last_progress.get() + 1);
 
         self.shared.device_accessed.set(false);
@@ -4401,7 +4588,39 @@ impl Drop for ResetRunLimit<'_> {
     }
 }
 
+/// Ends a run's blocks of one instruction however the run returns: the next
+/// run starts with ordinary blocks.
+struct OrdinaryBlocks<'a>(&'a CoreShared);
+impl Drop for OrdinaryBlocks<'_> {
+    fn drop(&mut self) {
+        self.0.set_single_blocks(false);
+    }
+}
+
 impl Core {
+    /// Debug builds run every handler a plain step skips and require each
+    /// to leave the word alone, in the state the step is taken in.
+    #[cfg(debug_assertions)]
+    fn assert_plain_step(&self, pc: u32, cpsr: u32, word: u32) -> Result<(), ExecutionError> {
+        assert!(
+            plain_word_reaches_no_decoder(word),
+            "plain step word {word:#010x} at {pc:#010x} has a host decoder"
+        );
+        let before = (self.reg(15), self.cpsr(), self.last_progress.get());
+        assert!(
+            self.execute_unprivileged_transfer(pc, cpsr, word)?
+                .is_none()
+                && self.status_instruction(pc, word)?.is_none(),
+            "plain step word {word:#010x} at {pc:#010x} was handled by the host"
+        );
+        assert_eq!(
+            before,
+            (self.reg(15), self.cpsr(), self.last_progress.get()),
+            "a skipped handler changed state for plain step word {word:#010x}"
+        );
+        Ok(())
+    }
+
     fn program_counter(&self) -> u32 {
         unsafe { ffi::dynarmic_get_reg(self.inst, 15) }
     }
@@ -4410,24 +4629,40 @@ impl Core {
     /// where it takes an interrupt and finds a budget spent: both halves of a
     /// 32-bit Thumb instruction. `kept` allows a page read earlier in the
     /// run, under the translation context that still holds.
-    fn fetch_block_entry(&self, kept: bool) -> Result<(), ExecutionError> {
+    fn fetch_block_entry(&self, until: Option<u64>, kept: bool) -> Result<(), ExecutionError> {
         let pc = self.program_counter();
+        if until == Some(u64::from(pc)) {
+            return Ok(());
+        }
+        // At a word boundary even a wide Thumb instruction fits. Only
+        // fetchability matters here. A kept translation already checks the
+        // generation, live descriptors, bounds and execute permission.
+        let unmapped = |message| ExecutionError::Memory {
+            fault: Fault::FetchUnmapped,
+            message,
+        };
+        if kept && pc & 2 == 0 {
+            if self.shared.kept_fetch_word(pc & !3).is_some() {
+                return Ok(());
+            }
+            return self
+                .shared
+                .fetch_page_miss(pc & !3)
+                .map(|_| ())
+                .map_err(unmapped);
+        }
         let fetch = |address: u32| {
             let fetched = if kept {
                 self.shared.fetch_with_cached_page(address)
             } else {
                 self.shared.fetch(address)
             };
-            fetched.map_err(|message| ExecutionError::Memory {
-                fault: Fault::FetchUnmapped,
-                message,
-            })
+            fetched.map_err(unmapped)
         };
-        let thumb = unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x20 != 0;
         if let Ok(word) = fetch(pc & !3)?
-            && thumb
             && pc & 2 != 0
             && athumb::wide((word >> 16) as u16)
+            && self.cpsr() & 0x20 != 0
         {
             // A refusal by the translation tables is left to the instruction
             // itself, as for the first word.
@@ -5223,6 +5458,7 @@ impl Cpu for Core {
         });
         self.shared.read_anchor.set(anchor);
         let _reset_run_limit = ResetRunLimit(&self.run_limit, &self.shared.read_anchor);
+        let _ordinary_blocks = OrdinaryBlocks(&self.shared);
         let remaining = || {
             self.run_limit
                 .get()
@@ -5234,19 +5470,8 @@ impl Cpu for Core {
         // Observers of a few instruction entries keep native execution:
         // translated blocks exit before each watched address, which then
         // steps through the observers.
-        let watched = self.shared.watched_pcs();
-        if let Some(pcs) = &watched {
-            let mut installed = self.shared.watched_installed.borrow_mut();
-            if installed
-                .as_ref()
-                .is_none_or(|old| !std::sync::Arc::ptr_eq(old, pcs))
-            {
-                unsafe { ffi::dynarmic_set_watched_pcs(self.inst, pcs.as_ptr(), pcs.len()) };
-                *installed = Some(pcs.clone());
-            }
-        }
-        let fastmem_allowed = request.until.is_none()
-            && watched.is_some()
+        let fastmem_allowed = self.shared.prepare_watches()
+            && request.until.is_none()
             && self.shared.fault_hooks.borrow().is_empty();
         let allow_batch = (stable
             || self.execution_policy.get() == fujimod_emulator_cpu::ExecutionPolicy::Interactive)
@@ -5283,12 +5508,10 @@ impl Cpu for Core {
                 // Left to the next run, the owner would map a page that
                 // offers execution a turn of the peers later. A fetch the
                 // translation tables refuse stays with the next run.
-                let entry = self.model == Model::CortexA7
-                    && request.until != Some(u64::from(self.program_counter()));
-                if entry {
+                if self.model == Model::CortexA7 {
                     // The last instruction may have changed the translation
                     // context the kept pages were read under.
-                    self.fetch_block_entry(allow_batch && !check_context)?;
+                    self.fetch_block_entry(request.until, allow_batch && !check_context)?;
                 }
                 // A Cortex-A7 takes an IRQ that the run's last instruction
                 // left pending and unmasked before the run ends, as Unicorn
@@ -5309,8 +5532,14 @@ impl Cpu for Core {
                 }
                 break ffi::DynarmicExitReason::Timeout;
             }
-            self.shared
-                .flush_changed_code(std::mem::take(&mut check_context));
+            // Only the privilege bits of CPSR feed A7 translation. Native
+            // batches preserve them and CP15. Consume the dirty bit here,
+            // after any early pause, immediately before refreshing the key.
+            // Descriptor writes and code invalidations are independent.
+            let read_context = std::mem::take(&mut check_context)
+                && (self.model != Model::CortexA7
+                    || unsafe { ffi::dynarmic_take_control_change(self.inst) });
+            self.shared.flush_changed_code(read_context);
             let asserted = std::mem::take(&mut check_irq) && self.shared.irq.get();
             // Unicorn takes an interrupt at a block entry, so only once the
             // instruction it interrupts is fetched: where that fetch finds no
@@ -5318,9 +5547,8 @@ impl Cpu for Core {
             if asserted
                 && self.model == Model::CortexA7
                 && unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x80 == 0
-                && request.until != Some(u64::from(self.program_counter()))
             {
-                self.fetch_block_entry(allow_batch)?;
+                self.fetch_block_entry(request.until, allow_batch)?;
             }
             if asserted && armv7a::enter_irq(self)? {
                 self.end_reservation_at_exception()?;
@@ -5388,8 +5616,9 @@ impl Cpu for Core {
                     break ffi::DynarmicExitReason::Stopped;
                 }
                 if let Some(address) = self.shared.replay_memory.take() {
+                    let state = unsafe { ffi::dynarmic_replay_state(self.inst) };
                     let prepared = self.shared.replay_mmio.take();
-                    let pc = unsafe { ffi::dynarmic_get_reg(self.inst, 15) };
+                    let pc = state.pc;
                     let instruction = self
                         .shared
                         .fetch_with_cached_page(pc)?
@@ -5403,7 +5632,7 @@ impl Cpu for Core {
                     // The replayed access is inside this instruction: board
                     // callbacks count it as entered, as in a single step.
                     self.shared.thumb_stepping.set(true);
-                    let completed = self.complete_mmio(pc, instruction, address, prepared);
+                    let completed = self.complete_mmio(state, instruction, address, prepared);
                     self.shared.thumb_stepping.set(false);
                     if completed {
                         check_irq = true;
@@ -5448,10 +5677,27 @@ impl Cpu for Core {
                     break native_exit;
                 } else if remaining() != 0 {
                     // No whole native block fits the remaining exact budget.
-                    // Step the few instructions left, as a retry from each
-                    // of them would first compile a block starting there.
-                    tail = remaining() <= NATIVE_TAIL_STEPS;
-                    replay = true;
+                    if self.model == Model::CortexA7
+                        && !self.shared.single_blocks.get()
+                        && remaining() >= 2
+                        && unsafe { ffi::dynarmic_get_cpsr(self.inst) } & 0x20 == 0
+                    {
+                        // Run the rest in blocks of one instruction, which
+                        // fit any budget. They execute as ordinary blocks
+                        // do and are translated once, apart from those.
+                        // Thumb blocks are not cut: their tails step.
+                        self.shared.set_single_blocks(true);
+                        #[cfg(test)]
+                        self.shared
+                            .single_block_tails
+                            .set(self.shared.single_block_tails.get() + 1);
+                    } else {
+                        // Step the few instructions left, as a retry from
+                        // each of them would first compile a block starting
+                        // there.
+                        tail = remaining() <= NATIVE_TAIL_STEPS;
+                        replay = true;
+                    }
                 }
                 continue;
             }
@@ -5507,13 +5753,35 @@ impl Cpu for Core {
                     return Ok(Exit::Stopped);
                 }
             };
+            #[cfg(test)]
+            if thumb {
+                self.shared
+                    .thumb_steps
+                    .set(self.shared.thumb_steps.get() + 1);
+            }
             self.shared.stopped.set(false);
             self.shared.observe_instruction(pc, bytes);
             if self.shared.stopped.get() || remaining() == 0 {
                 break ffi::DynarmicExitReason::Stopped;
             }
+            // Most stepped instructions are plain: none of the handlers below
+            // decodes them, so they skip the lot.
+            let plain = !thumb && plain_step_word(word);
+            #[cfg(test)]
+            let plain = plain && !self.shared.full_steps_only.get();
+            #[cfg(debug_assertions)]
+            if plain {
+                self.assert_plain_step(pc, cpsr, word)?;
+            }
+            #[cfg(test)]
+            self.shared
+                .plain_steps
+                .set(self.shared.plain_steps.get() + u64::from(plain));
             // A32 words only: the decoder does not know Thumb halfwords.
-            if !thumb && let Some(aborted) = self.execute_unprivileged_transfer(pc, cpsr, word)? {
+            if !plain
+                && !thumb
+                && let Some(aborted) = self.execute_unprivileged_transfer(pc, cpsr, word)?
+            {
                 if aborted {
                     return Ok(Exit::Stopped);
                 }
@@ -5535,7 +5803,8 @@ impl Cpu for Core {
                     athumb::Step::Jit { boundary: ends } => boundary = ends,
                 }
             }
-            if !thumb
+            if !plain
+                && !thumb
                 && stable
                 && request.until.is_none()
                 && self.shared.rprofile.is_some()
@@ -5545,7 +5814,8 @@ impl Cpu for Core {
                 check_irq = true;
                 continue;
             }
-            if !thumb
+            if !plain
+                && !thumb
                 && stable
                 && word & 0x0f80_0000 == 0x0a80_0000
                 && request.until.is_none()
@@ -5553,8 +5823,9 @@ impl Cpu for Core {
             {
                 continue;
             }
-            if !thumb
-                && ((self.shared.rprofile.is_some() || (allow_batch && remaining() > 1))
+            if !plain
+                && !thumb
+                && ((self.shared.rprofile.is_some() || allow_batch)
                     && self.board_owns_instructions.get()
                     || (!self.board_owns_instructions.get() && self.shared.parallel_ram.get()))
                 && armv7a::exclusive_instruction(word)
@@ -5572,9 +5843,18 @@ impl Cpu for Core {
                 self.shared
                     .inlined_exclusives
                     .set(self.shared.inlined_exclusives.get() + 1);
+                // Unicorn exits before an owned exclusive. Once the board
+                // charges its last entry there is no next block this turn.
+                if self.model == Model::CortexA7
+                    && self.board_owns_instructions.get()
+                    && remaining() == 0
+                {
+                    return Ok(Exit::Stopped);
+                }
                 continue;
             }
-            if !thumb
+            if !plain
+                && !thumb
                 && self.shared.parallel_ram.get()
                 && self.shared.rprofile.is_none()
                 && matches!(word & 0x0fff_ffff, 0x0320_f002..=0x0320_f004)
@@ -5611,7 +5891,8 @@ impl Cpu for Core {
                     _ => unreachable!(),
                 }
             }
-            if self.shared.parallel_ram.get()
+            if !plain
+                && self.shared.parallel_ram.get()
                 && self.shared.rprofile.is_none()
                 && (word & 0x0f00_0f10 == 0x0e00_0f10)
                 && ((word >> 16) & 15 == 9)
@@ -5677,7 +5958,8 @@ impl Cpu for Core {
                     }
                 }
             }
-            if (self.board_owns_instructions.get() || self.shared.parallel_ram.get())
+            if !plain
+                && (self.board_owns_instructions.get() || self.shared.parallel_ram.get())
                 && self.shared.rprofile.is_none()
                 && ((armv7a::framework_instruction(word)
                     && !armv7a::mpidr_read(word)
@@ -5732,7 +6014,8 @@ impl Cpu for Core {
                     status::ReturnState::Aborted => return Ok(Exit::Stopped),
                 }
             }
-            if !thumb
+            if !plain
+                && !thumb
                 && let Some(outcome) = self
                     .status_instruction(pc, word)
                     .map_err(|error| format!("{error} (instruction {word:#010x} at {pc:#010x})"))?
@@ -5747,7 +6030,7 @@ impl Cpu for Core {
                 self.last_progress.set(self.last_progress.get() + 1);
                 continue;
             }
-            if !thumb && coprocessor_unanswered(word, self.shared.rprofile.is_some()) {
+            if !plain && !thumb && coprocessor_unanswered(word, self.shared.rprofile.is_some()) {
                 self.last_progress.set(self.last_progress.get() + 1);
                 if word >> 28 != 15 && !arm::condition_passes(word >> 28, cpsr) {
                     // A failed condition retires it unexecuted, as Unicorn does.
@@ -5759,7 +6042,8 @@ impl Cpu for Core {
                     "coprocessor instruction {word:#010x} at {pc:#010x}"
                 )));
             }
-            if !thumb
+            if !plain
+                && !thumb
                 && armv7a::is_vfp_instruction(word)
                 && (word >> 28 == 15 || arm::condition_passes(word >> 28, cpsr))
                 && !self.vfp_accessible()
@@ -5795,7 +6079,7 @@ impl Cpu for Core {
             self.shared.fault.replace(None);
             self.shared.abort.set(None);
             self.tightened.set(false);
-            if boundary || !thumb && armv7a::block_boundary(word) {
+            if !plain && (boundary || !thumb && armv7a::block_boundary(word)) {
                 check_irq = true;
                 check_context = true;
             }
@@ -6156,6 +6440,191 @@ impl Cpu for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod budget_tails;
+
+    #[test]
+    fn replayed_device_transfers_match_unicorn() {
+        use fujimod_emulator_cpu_unicorn::{Library, aprofile};
+        type Log = Vec<(u64, u32, Option<u64>)>;
+        unsafe fn read(offset: u64, width: u32, data: *mut c_void) -> u64 {
+            unsafe { &mut *data.cast::<Log>() }.push((offset, width, None));
+            0x1234_abcd
+        }
+        unsafe fn write(offset: u64, width: u32, value: u64, data: *mut c_void) {
+            unsafe { &mut *data.cast::<Log>() }.push((offset, width, Some(value)));
+        }
+        fn run(cpu: &dyn Cpu) -> (Log, [u64; 3], Option<u64>) {
+            cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            cpu.map_zeroed(0, 4096, 7).unwrap();
+            let mut log = Log::new();
+            // The callbacks run synchronously and are removed before log moves.
+            unsafe {
+                cpu.map_mmio(
+                    0x8000,
+                    4096,
+                    Mmio {
+                        read,
+                        write,
+                        data: (&raw mut log).cast(),
+                    },
+                )
+                .unwrap();
+            }
+            cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+                .unwrap();
+            cpu.write_register(arm::CORE[0], &0x8000u32.to_le_bytes())
+                .unwrap();
+            let code = [
+                0xe5d0_1001u32, // ldrb r1,[r0,#1]
+                0xe580_1004,    // str r1,[r0,#4]
+                0xe590_2008,    // ldr r2,[r0,#8]
+                0xe5c0_2002,    // strb r2,[r0,#2]
+                0xe281_1001,    // add r1,r1,#1
+            ];
+            for (i, word) in code.into_iter().enumerate() {
+                cpu.write_memory(4 * i as u64, &word.to_le_bytes()).unwrap();
+            }
+            cpu.set_loop_window(true).unwrap();
+            let exit = cpu
+                .run(Run {
+                    begin: 0,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(code.len()),
+                })
+                .unwrap();
+            assert!(matches!(exit, Exit::Stopped), "{exit:?}");
+            let mut regs = [0; 3];
+            cpu.read_scalars(&[arm::CORE[1], arm::CORE[2], Register::Pc], &mut regs)
+                .unwrap();
+            let progress = cpu.instruction_progress();
+            cpu.unmap(0x8000, 4096).unwrap();
+            (log, regs, progress)
+        }
+        let raw = Library::linked()
+            .unwrap()
+            .open(Model::CortexA7, 1 << 20)
+            .unwrap();
+        let reference = aprofile::Core::new(raw, Default::default()).unwrap();
+        let expected = run(&reference);
+        assert_eq!(expected.0.len(), 4);
+        assert_eq!(expected.1, [0xce, 0x1234_abcd, 20]);
+        assert_eq!(run(&Core::new(Model::CortexA7).unwrap()), expected);
+    }
+
+    #[test]
+    fn stepped_mmu_enable_changes_the_next_native_turn() {
+        use fujimod_emulator_cpu_unicorn::{Library, aprofile};
+
+        fn run(cpu: &dyn Cpu) -> [u64; 3] {
+            cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            cpu.map_zeroed(0, 0x104000, 7).unwrap();
+            cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+                .unwrap();
+            // Set up a section that moves the entire first MiB. The last
+            // instruction of the first turn enables translation.
+            let code = [
+                0xe3a0_1901u32, // mov r1,#0x4000
+                0xee02_1f10,    // mcr TTBR0
+                0xe3a0_2003,    // mov r2,#3
+                0xee03_2f10,    // mcr DACR
+                0xee11_0f10,    // mrc SCTLR
+                0xe380_0001,    // orr r0,r0,#1
+                0xee01_0f10,    // mcr SCTLR
+            ];
+            for (i, word) in code.into_iter().enumerate() {
+                cpu.write_memory(0x1000 + 4 * i as u64, &word.to_le_bytes())
+                    .unwrap();
+            }
+            cpu.write_memory(0x4000, &0x0010_0c02u32.to_le_bytes())
+                .unwrap();
+            for (p, add) in [(0x2000, 0xe283_3001u32), (0x102000, 0xe283_3002)] {
+                cpu.write_memory(p, &add.to_le_bytes()).unwrap();
+                cpu.write_memory(p + 4, &0xeaff_fffdu32.to_le_bytes())
+                    .unwrap();
+            }
+            for (begin, instructions) in [(0x1000, code.len()), (0x2000, 8), (0x2000, 8)] {
+                cpu.set_loop_window(true).unwrap();
+                let exit = cpu
+                    .run(Run {
+                        begin,
+                        until: None,
+                        watchdog_us: 0,
+                        instructions: Some(instructions),
+                    })
+                    .unwrap();
+                assert!(matches!(exit, Exit::Stopped), "{exit:?}");
+                assert_eq!(cpu.instruction_progress(), Some(instructions as u64));
+            }
+            let mut regs = [0; 3];
+            cpu.read_scalars(&[arm::CORE[3], Register::Pc, arm::CPSR], &mut regs)
+                .unwrap();
+            regs
+        }
+
+        let raw = Library::linked()
+            .unwrap()
+            .open(Model::CortexA7, 1 << 20)
+            .unwrap();
+        let reference = aprofile::Core::new(raw, Default::default()).unwrap();
+        let expected = run(&reference);
+        assert_eq!(expected[0], 16);
+        assert_eq!(run(&Core::new(Model::CortexA7).unwrap()), expected);
+    }
+
+    #[test]
+    fn budget_fetch_checks_a_thumb_second_half_only_when_wide() {
+        use fujimod_emulator_cpu_unicorn::{Library, aprofile};
+
+        fn run(cpu: &dyn Cpu, first: u16) -> (Option<Fault>, u64, u64, u64) {
+            cpu.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            cpu.map_zeroed(0, 0x1000, 7).unwrap();
+            cpu.write_register(arm::CPSR, &0xd3u32.to_le_bytes())
+                .unwrap();
+            cpu.write_register(arm::CORE[0], &0xfffu32.to_le_bytes())
+                .unwrap();
+            cpu.write_memory(0, &0xe281_1001u32.to_le_bytes()).unwrap(); // add r1,r1,#1
+            cpu.write_memory(4, &0xe12f_ff10u32.to_le_bytes()).unwrap(); // bx r0
+            cpu.write_memory(0xffe, &first.to_le_bytes()).unwrap();
+            cpu.set_loop_window(true).unwrap();
+            let fault = match cpu.run(Run {
+                begin: 0,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(2),
+            }) {
+                Ok(Exit::Stopped) => None,
+                Err(ExecutionError::Memory { fault, .. }) => Some(fault),
+                other => panic!("unexpected exit {other:?}"),
+            };
+            let mut regs = [0; 2];
+            cpu.read_scalars(&[Register::Pc, arm::CPSR], &mut regs)
+                .unwrap();
+            (
+                fault,
+                cpu.instruction_progress().unwrap(),
+                regs[0] & !1,
+                regs[1],
+            )
+        }
+
+        for first in [0x2129, 0xf240] {
+            // MOVS or the first half of MOVW
+            let raw = Library::linked()
+                .unwrap()
+                .open(Model::CortexA7, 1 << 20)
+                .unwrap();
+            let reference = aprofile::Core::new(raw, Default::default()).unwrap();
+            let expected = run(&reference, first);
+            assert_eq!(
+                expected.0,
+                (first == 0xf240).then_some(Fault::FetchUnmapped)
+            );
+            assert_eq!(expected.1, 2);
+            assert_eq!(run(&Core::new(Model::CortexA7).unwrap(), first), expected);
+        }
+    }
 
     #[test]
     fn unpredictable_instruction_stops_at_the_word() {
@@ -7370,6 +7839,138 @@ mod tests {
     }
 
     #[test]
+    fn plain_words_reach_no_host_handler() {
+        // Every A32 word of one condition: the decoders look at the
+        // condition only to tell 0b1111 apart, which is never plain.
+        let failures = std::sync::Mutex::new(Vec::new());
+        let plain = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for part in 0..8u32 {
+                let (failures, plain) = (&failures, &plain);
+                scope.spawn(move || {
+                    let mut count = 0;
+                    for body in (part << 25)..((part + 1) << 25) {
+                        for condition in [0xe, 0x0] {
+                            let word = condition << 28 | body;
+                            if plain_step_word(word) {
+                                count += 1;
+                                if !plain_word_reaches_no_decoder(word) {
+                                    failures.lock().unwrap().push(word);
+                                    return;
+                                }
+                            }
+                        }
+                        assert!(!plain_step_word(0xf000_0000 | body));
+                    }
+                    plain.fetch_add(count, Ordering::Relaxed);
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        assert!(
+            failures.is_empty(),
+            "plain words with a host decoder: {failures:#010x?}"
+        );
+        // The fast path is worth nothing if it admits little: most of the
+        // encoding space outside the coprocessors is plain.
+        assert!(plain.into_inner() > 2 * (1 << 27));
+    }
+
+    /// Twelve instructions that touch registers, flags, the stack and the
+    /// PC, and return to 0x1100.
+    const STRAIGHT_LINE: [u32; 12] = [
+        0xe3a0_0005, // mov r0, #5
+        0xe280_1003, // add r1, r0, #3
+        0xe150_0001, // cmp r0, r1
+        0x0a00_0000, // beq +0 (not taken)
+        0xe3a0_2001, // mov r2, #1
+        0xe081_3000, // add r3, r1, r0
+        0xe58d_3000, // str r3, [sp]
+        0xe59d_4000, // ldr r4, [sp]
+        0xe92d_0018, // push {r3, r4}
+        0xe8bd_0060, // pop {r5, r6}
+        0xe1a0_7084, // lsl r7, r4, #1
+        0xe12f_ff1e, // bx lr
+    ];
+
+    type StraightLineState = (Vec<u32>, u32, [u8; 16]);
+
+    /// Run [`STRAIGHT_LINE`] in runs of `budget` instructions and give the
+    /// registers, CPSR and stack after each run, by instructions executed.
+    fn straight_line(cpu: &Core, budget: usize) -> Vec<(usize, StraightLineState)> {
+        cpu.map_zeroed(0x1000, 0x2000, 7).unwrap();
+        for (index, word) in STRAIGHT_LINE.iter().enumerate() {
+            cpu.write_memory(0x1000 + index as u64 * 4, &word.to_le_bytes())
+                .unwrap();
+        }
+        cpu.set_reg(13, 0x2800);
+        cpu.set_reg(14, 0x1100);
+        let mut states = Vec::new();
+        let (mut begin, mut done) = (0x1000, 0);
+        while done < STRAIGHT_LINE.len() {
+            let instructions = budget.min(STRAIGHT_LINE.len() - done);
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(instructions),
+            })
+            .unwrap();
+            assert_eq!(cpu.instruction_progress(), Some(instructions as u64));
+            assert!(!cpu.shared.single_blocks.get());
+            done += instructions;
+            let registers: Vec<u32> = (0..16).map(|r| cpu.reg(r)).collect();
+            begin = u64::from(registers[15]);
+            let mut stack = [0; 16];
+            cpu.read_memory(0x27f8, &mut stack).unwrap();
+            states.push((done, (registers, cpu.cpsr(), stack)));
+        }
+        states
+    }
+
+    #[test]
+    fn a_plain_step_matches_the_full_step_path() {
+        // One instruction a run: each is stepped, once past the host's
+        // handlers and once through all of them.
+        let plain = Core::new(Model::CortexA7).unwrap();
+        let full = Core::new(Model::CortexA7).unwrap();
+        full.shared.full_steps_only.set(true);
+        let stepped = straight_line(&plain, 1);
+        assert_eq!(stepped, straight_line(&full, 1));
+        assert_eq!(plain.shared.plain_steps.get(), 12);
+        assert_eq!(full.shared.plain_steps.get(), 0);
+        let (registers, _, _) = &stepped.last().unwrap().1;
+        assert_eq!(
+            (registers[15], registers[7], registers[6]),
+            (0x1100, 26, 13)
+        );
+    }
+
+    #[test]
+    fn a_budget_tail_in_single_blocks_matches_stepping() {
+        // The reference steps every instruction through every handler.
+        let reference = Core::new(Model::CortexA7).unwrap();
+        reference.shared.full_steps_only.set(true);
+        let reference = straight_line(&reference, 1);
+        for budget in [2, 3, 4, 5, 7, 11, 12] {
+            let cpu = Core::new(Model::CortexA7).unwrap();
+            for (done, state) in straight_line(&cpu, budget) {
+                assert_eq!(state, reference[done - 1].1, "budget {budget} at {done}");
+            }
+            // The ordinary blocks hold three, one, four, one and three of
+            // the instructions. These budgets end inside one with two or
+            // more instructions to go; all twelve end on a boundary.
+            let tails = cpu.shared.single_block_tails.get();
+            match budget {
+                2 | 3 | 7 | 11 => assert_ne!(tails, 0, "budget {budget}"),
+                12 => assert_eq!(tails, 0),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
     fn test_dynarmic_execution() {
         let core = Core::new(Model::CortexA7).expect("create dynarmic core");
         let mut ram = vec![0u8; 0x10000];
@@ -8235,6 +8836,82 @@ mod tests {
     }
 
     #[test]
+    fn a_last_strex_in_a_rewritten_tail_defers_the_fetch_to_the_next_turn() {
+        let run = |stepping| {
+            // Rewrite the second word in a short tail to branch to STREX.
+            // The store finishes this turn. The next page waits for another.
+            let (cpu, monitors, owner, _) = owned_exclusive_core(&[
+                0xe581_0000, // str r0, [r1]
+                0xe1a0_8008, // mov r8, r8
+                0xe1a0_8008,
+                0xe1a0_8008,
+                0xeaff_fffe,
+            ]);
+            cpu.write_memory(0x7ffc, &0xe182_4f93u32.to_le_bytes())
+                .unwrap(); // strex r4,r3,[r2]
+            cpu.set_reg(0, 0xea00_1bfc); // b 0x7ffc from 0x1004
+            cpu.set_reg(1, 0x1004);
+            cpu.set_reg(2, 0x2000);
+            cpu.set_reg(3, 42);
+            cpu.set_reg(4, 99);
+            monitors.lock().unwrap().load(owner, 0x2000, 4);
+            cpu.shared.full_steps_only.set(stepping);
+            let mut done = 0;
+            let mut pc = 0x1000;
+            let result = loop {
+                cpu.set_loop_window(true).unwrap();
+                let exit = cpu.run(Run {
+                    begin: pc,
+                    until: None,
+                    watchdog_us: 0,
+                    instructions: Some(if stepping { 1 } else { 3 }),
+                });
+                done += cpu.instruction_progress().unwrap();
+                if !stepping || done >= 3 || !matches!(exit, Ok(Exit::Stopped)) {
+                    break exit;
+                }
+                assert_eq!(cpu.instruction_progress(), Some(1));
+                pc = u64::from(cpu.reg(15));
+            };
+            assert!(
+                matches!(result, Ok(Exit::Stopped)),
+                "stepping={stepping}: {result:?}"
+            );
+            cpu.set_loop_window(true).unwrap();
+            let result = cpu.run(Run {
+                begin: u64::from(cpu.reg(15)),
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(1),
+            });
+            assert_eq!(cpu.instruction_progress(), Some(0));
+            assert!(
+                matches!(
+                    result,
+                    Err(ExecutionError::Memory {
+                        fault: Fault::FetchUnmapped,
+                        ..
+                    })
+                ),
+                "stepping={stepping}: {result:?}"
+            );
+            assert_eq!(cpu.shared.single_block_tails.get(), u64::from(!stepping));
+            assert_eq!((done, cpu.reg(15), cpu.reg(4)), (3, 0x8000, 0));
+            assert_eq!(monitors.lock().unwrap().reservation(owner), None);
+            let mut data = [0; 4];
+            cpu.read_memory(0x2000, &mut data).unwrap();
+            assert_eq!(data, 42u32.to_le_bytes());
+            (
+                done,
+                (0..16).map(|i| cpu.reg(i)).collect::<Vec<_>>(),
+                cpu.cpsr(),
+                data,
+            )
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
     fn native_batches_clear_a_reservation_live_before_the_run() {
         let (cpu, monitors, _, peer) = owned_exclusive_core(&[
             0xe280_0001, // add r0, r0, #1
@@ -9016,7 +9693,7 @@ mod tests {
         .unwrap();
         probe.later_hook.set(Some(later_hook));
 
-        assert!(cpu.shared.watched_pcs().unwrap().is_empty());
+        assert!(cpu.shared.collect_watched_pcs().unwrap().is_empty());
         cpu.set_loop_window(true).unwrap();
         cpu.set_cpsr(0x13).unwrap();
         cpu.set_interrupt(Interrupt::Irq, true).unwrap();
@@ -10156,6 +10833,132 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_fetch_answers_only_what_the_page_cache_would() {
+        let core = Core::new(Model::CortexA7).unwrap();
+        core.map_zeroed(0, 0x20_3000, 7).unwrap();
+        core.map_zeroed(0x40_0000, 0x1000, 3).unwrap();
+        let cp = |crn| arm::Coprocessor {
+            cp: 15,
+            crn,
+            crm: 0,
+            opc1: 0,
+            opc2: 0,
+            secure: 0,
+            wide: false,
+        };
+        // Every fetch, kept or not, must agree with the page cache's own
+        // answer, and a kept one must be an entry the cache already held.
+        let check = |address: u32, kept: bool| {
+            let fast = core.shared.kept_fetch_word(address);
+            assert_eq!(fast.is_some(), kept, "{address:#x}");
+            let full = match core.shared.native_access(address, 4, Access::Fetch) {
+                Some(NativeAccess::Ram(pointer, _)) => Some(pointer.cast_const().cast()),
+                _ => None,
+            };
+            if kept {
+                assert_eq!(fast, full, "{address:#x}");
+            }
+            assert_eq!(
+                core.shared.fetch_with_cached_page(address),
+                core.shared.fetch(address),
+                "{address:#x}"
+            );
+            full
+        };
+        // Translation off: the first fetch fills the cache, later ones keep it.
+        assert!(check(0x1000, false).is_some());
+        assert!(check(0x1004, true).is_some());
+        assert!(check(0x1ffc, true).is_some());
+        // A word across the page end is never kept.
+        assert!(core.shared.kept_fetch_word(0x1ffe).is_none());
+        // Memory without execute permission is not fetched from the cache.
+        assert!(check(0x40_0000, false).is_none());
+        assert!(check(0x40_0000, false).is_none());
+        // A mapping change starts a generation: nothing is kept across it.
+        core.map_zeroed(0x50_0000, 0x1000, 7).unwrap();
+        assert!(check(0x1004, false).is_some());
+        assert!(check(0x1008, true).is_some());
+
+        // Translation on, one section at 0x2000_0000.
+        core.coprocessor(cp(3), Some(1)).unwrap();
+        core.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+        core.coprocessor(cp(2), Some(0x4000)).unwrap();
+        core.shared.mapping_changed();
+        let descriptor = |word: u32| core.write_memory(0x4800, &word.to_le_bytes()).unwrap();
+        descriptor(0x0010_0c02);
+        core.write_memory(0x10_0100, &0x1234_5678u32.to_le_bytes())
+            .unwrap();
+        core.write_memory(0x20_0100, &0x9abc_def0u32.to_le_bytes())
+            .unwrap();
+        assert!(check(0x2000_0100, false).is_some());
+        assert!(check(0x2000_0100, true).is_some());
+        assert_eq!(
+            core.shared.fetch_with_cached_page(0x2000_0100),
+            Ok(Ok(0x1234_5678))
+        );
+        // A rewritten descriptor is seen at the next fetch: another frame,
+        // then no execution, then no mapping.
+        descriptor(0x0020_0c02);
+        assert!(check(0x2000_0100, false).is_some());
+        assert_eq!(
+            core.shared.fetch_with_cached_page(0x2000_0100),
+            Ok(Ok(0x9abc_def0))
+        );
+        assert!(check(0x2000_0104, true).is_some());
+        descriptor(0x0020_0c12);
+        assert!(check(0x2000_0100, false).is_none());
+        descriptor(0);
+        assert!(check(0x2000_0100, false).is_none());
+        assert!(matches!(
+            core.shared.fetch_with_cached_page(0x2000_0100),
+            Ok(Err(_))
+        ));
+    }
+
+    #[test]
+    fn a_flush_is_skipped_only_while_nothing_is_due() {
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
+        for i in 0..4 {
+            cpu.write_memory(0x1000 + i * 4, &0xe280_0001u32.to_le_bytes())
+                .unwrap(); // add r0, r0, #1
+        }
+        cpu.write_memory(0x1010, &0xeaff_fffeu32.to_le_bytes())
+            .unwrap(); // b .
+        let run = || {
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: 0x1000,
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(4),
+            })
+            .unwrap();
+            cpu.reg(0)
+        };
+        assert_eq!(run(), 4);
+        let flushes = cpu.shared.memory_flushes.get();
+        assert!(!cpu.shared.flush_is_due());
+        cpu.shared.flush_changed_code(false);
+        assert_eq!(cpu.shared.memory_flushes.get(), flushes);
+        // A write to a translated word is reported and the next flush takes
+        // it, so the run after it executes the new word.
+        cpu.write_memory(0x1004, &0xe280_0010u32.to_le_bytes())
+            .unwrap(); // add r0, r0, #16
+        assert!(cpu.shared.flush_is_due());
+        cpu.shared.flush_changed_code(false);
+        assert_eq!(cpu.shared.memory_flushes.get(), flushes + 1);
+        assert!(!cpu.shared.flush_is_due());
+        assert_eq!(run(), 4 + 3 + 16);
+        // A flush that is not due still reads a context when asked to.
+        let control = cpu.shared.control_flushes.get();
+        cpu.shared.mmu_context.set(None);
+        assert!(!cpu.shared.flush_is_due());
+        cpu.shared.flush_changed_code(true);
+        assert_eq!(cpu.shared.control_flushes.get(), control + 1);
+    }
+
+    #[test]
     fn cached_loop_proof_checks_changed_instructions() {
         let cpu = Core::new(Model::CortexA7).unwrap();
         cpu.map_zeroed(0x1000, 4096, 7).unwrap();
@@ -10414,7 +11217,7 @@ mod tests {
         .unwrap();
         // Thumb entries would sit at the halfwords between the words.
         assert_eq!(
-            cpu.shared.watched_pcs().as_deref(),
+            cpu.shared.collect_watched_pcs().as_deref(),
             Some(&[0x1004u32, 0x1006, 0x1008, 0x100a, 0x100c][..])
         );
         // ARM code still exits at, and observes, only its own entries.
@@ -10448,11 +11251,11 @@ mod tests {
         assert_eq!(cpu.reg(0), 8);
         assert_eq!(entries.seen, [0x1010]);
         assert_eq!(
-            cpu.shared.watched_installed.borrow().as_deref(),
+            cpu.shared.watched.borrow().as_ref().unwrap().as_deref(),
             Some(&[0x1010u32][..])
         );
         // A hook over every instruction still steps each one.
-        assert!(cpu.shared.watched_pcs().is_some());
+        assert!(cpu.shared.collect_watched_pcs().is_some());
         unsafe {
             cpu.install_hook(Hook::Instruction {
                 callback: record_entry,
@@ -10461,7 +11264,7 @@ mod tests {
             })
         }
         .unwrap();
-        assert!(cpu.shared.watched_pcs().is_none());
+        assert!(cpu.shared.collect_watched_pcs().is_none());
     }
 
     #[test]
@@ -10516,8 +11319,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
-    fn a_budget_shorter_than_the_block_steps_its_tail() {
+    fn a_budget_shorter_than_the_block_runs_blocks_of_one() {
         let cpu = Core::new(Model::CortexA7).unwrap();
         cpu.map_zeroed(0x1000, 0x1000, 7).unwrap();
         for i in 0..8 {
@@ -10536,9 +11338,13 @@ mod tests {
         .unwrap();
         assert_eq!(cpu.instruction_progress(), Some(5));
         assert_eq!((cpu.reg(0), cpu.reg(15)), (5, 0x1014));
-        // The eight-entry block does not fit, so the run steps all five
-        // instead of retrying a shorter block after each step.
-        assert_eq!(cpu.shared.native_attempts.get(), 1);
+        // The eight-entry block does not fit, so the run executes all five
+        // as blocks of one instruction in a second native batch, steps
+        // none, and leaves ordinary blocks to the next run.
+        assert_eq!(cpu.shared.native_attempts.get(), 2);
+        assert_eq!(cpu.shared.single_block_tails.get(), 1);
+        assert_eq!(cpu.shared.plain_steps.get(), 0);
+        assert!(!cpu.shared.single_blocks.get());
         cpu.set_loop_window(true).unwrap();
         cpu.run(Run {
             begin: 0x1014,
@@ -10579,6 +11385,110 @@ mod tests {
             .unwrap();
             assert_eq!(cpu.reg(0), 0x1_0000 + RUN as u32 * width, "{word:#x}");
         }
+    }
+
+    /// A Cortex-A7 in Supervisor mode with ARM code that enters `thumb`
+    /// at 0x1008, RAM at 0x2000 in r2 and a device at 0x8000_0000 in r6.
+    fn thumb_core(thumb: &[u16]) -> Core {
+        unsafe fn read(_: u64, _: u32, _: *mut c_void) -> u64 {
+            0x1234
+        }
+        unsafe fn write(_: u64, _: u32, _: u64, _: *mut c_void) {}
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0x1000, 0x2000, 7).unwrap();
+        unsafe {
+            cpu.map_mmio(
+                0x8000_0000,
+                0x1000,
+                Mmio {
+                    read,
+                    write,
+                    data: std::ptr::null_mut(),
+                },
+            )
+        }
+        .unwrap();
+        // add r0, pc, #1; bx r0
+        let mut code: Vec<u8> = [0xe28f_0001u32, 0xe12f_ff10]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        code.extend(thumb.iter().flat_map(|half| half.to_le_bytes()));
+        cpu.write_memory(0x1000, &code).unwrap();
+        cpu.write_register(arm::CPSR, &0x1d3u32.to_le_bytes())
+            .unwrap();
+        cpu.set_reg(2, 0x2000);
+        cpu.set_reg(6, 0x8000_0000);
+        cpu.set_reg(13, 0x2800);
+        cpu
+    }
+
+    /// Run `cpu` from 0x1000 in translated blocks; the Thumb instructions
+    /// that took the step path and the native runs.
+    fn thumb_steps(cpu: &Core, instructions: usize) -> (u64, u64) {
+        cpu.set_loop_window(true).unwrap();
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(instructions),
+        })
+        .unwrap();
+        (
+            cpu.shared.thumb_steps.get(),
+            cpu.shared.native_attempts.get(),
+        )
+    }
+
+    #[test]
+    fn a_thumb_budget_steps_and_resumes_inside_an_it_block() {
+        let cpu = thumb_core(&[
+            0xbf1f, // itttt ne (Z is clear)
+            0x3101, // addne r1, #1
+            0x3102, // addne r1, #2
+            0x3104, // addne r1, #4
+            0x3108, // addne r1, #8
+            0xe7fe, // b .
+        ]);
+        let (steps, _) = thumb_steps(&cpu, 2 + 1);
+        assert_eq!(cpu.reg(15), 0x100a);
+        assert_eq!(cpu.cpsr() & athumb::IT, 0x0600_1c00);
+        let resume = || {
+            cpu.set_loop_window(true).unwrap();
+            cpu.run(Run {
+                begin: u64::from(cpu.reg(15)),
+                until: None,
+                watchdog_us: 0,
+                instructions: Some(2),
+            })
+            .unwrap();
+            assert_eq!(cpu.instruction_progress(), Some(2));
+            assert_eq!(cpu.shared.single_block_tails.get(), 0);
+        };
+        // Two of the four predicated additions fit. Both must step.
+        resume();
+        assert_eq!(cpu.shared.thumb_steps.get() - steps, 2);
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (3, 0x100e));
+        assert_eq!(cpu.cpsr() & athumb::IT, 0x1c00);
+        resume();
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (15, 0x1012));
+        assert_eq!(cpu.cpsr() & athumb::IT, 0);
+    }
+
+    #[test]
+    fn a_thumb_budget_steps_both_halves_of_a_wide_instruction_once() {
+        let cpu = thumb_core(&[
+            0x3101, // adds r1, #1
+            0xf240, 0x31e8, // movw r1, #1000, across two aligned words
+            0x3101, // adds r1, #1
+            0x3101, // adds r1, #1
+            0xe7fe, // b .
+        ]);
+        let (steps, native) = thumb_steps(&cpu, 2 + 2);
+        assert_eq!((steps, native), (2, 1));
+        assert_eq!(cpu.shared.single_block_tails.get(), 0);
+        assert_eq!(cpu.instruction_progress(), Some(4));
+        assert_eq!((cpu.reg(1), cpu.reg(15)), (1000, 0x100e));
     }
 
     #[test]

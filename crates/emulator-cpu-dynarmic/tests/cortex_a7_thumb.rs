@@ -267,6 +267,38 @@ fn thumb_matches_unicorn_instruction_for_instruction() {
 }
 
 #[test]
+fn changing_watches_between_native_turns_matches_unicorn() {
+    let mut logs = [Box::default(), Box::default()];
+    let cpus = backends(&[0x0001, 0xe280].repeat(4), &mut logs); // add r0,r0,#1
+    for (cpu, log) in cpus.iter().zip(logs.iter_mut()) {
+        let turn = || {
+            cpu.set_loop_window(true).unwrap();
+            run(&**cpu, 4, CODE + 16);
+        };
+        turn();
+        for offset in [4, 8] {
+            let pc = u64::from(CODE) + offset;
+            // The log lives through removal of each observer.
+            let hook = unsafe {
+                cpu.install_hook(Hook::Instruction {
+                    callback: entered,
+                    data: (&raw mut **log).cast(),
+                    range: HookRange::Inclusive { begin: pc, end: pc },
+                })
+            }
+            .unwrap();
+            turn();
+            turn();
+            cpu.remove_hook(hook).unwrap();
+            turn();
+        }
+    }
+    assert_same_state(&*cpus[0], &*cpus[1]);
+    assert_eq!(logs[0].entries.len(), 4);
+    assert_eq!(logs[1].entries, logs[0].entries);
+}
+
+#[test]
 fn watched_thumb_entries_match_unicorn_between_native_batches() {
     let [unicorn, _] = compare(
         SEQUENCE,
