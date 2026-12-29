@@ -17,7 +17,7 @@ mod status;
 pub use rprofile::Config as RProfileConfig;
 
 use fujimod_emulator_cpu::{
-    code::{CodeTracker, Invalidations},
+    code::{CodeTracker, Invalidations, TranslatedCodeMegabytes},
     memory::Backing,
     *,
 };
@@ -3398,17 +3398,30 @@ impl Core {
                 );
             }
         };
-        Self::construct(model, code_tracker, profile)
+        Self::construct(model, code_tracker, profile, None)
+    }
+
+    pub fn new_a7(
+        code_tracker: CodeTracker,
+        translated_code_megabytes: Option<TranslatedCodeMegabytes>,
+    ) -> Result<Self, String> {
+        Self::construct(
+            Model::CortexA7,
+            code_tracker,
+            None,
+            translated_code_megabytes,
+        )
     }
 
     pub fn new_rprofile(config: RProfileConfig, code_tracker: CodeTracker) -> Result<Self, String> {
-        Self::construct(Model::CortexR5F, code_tracker, Some(config))
+        Self::construct(Model::CortexR5F, code_tracker, Some(config), None)
     }
 
     fn construct(
         model: Model,
         code_tracker: CodeTracker,
         profile: Option<RProfileConfig>,
+        translated_code_megabytes: Option<TranslatedCodeMegabytes>,
     ) -> Result<Self, String> {
         let thumb_only = model == Model::CortexM4;
         let shared = Box::new(CoreShared {
@@ -3562,7 +3575,10 @@ impl Core {
             observe_write: Self::observe_write,
         };
 
-        let inst = unsafe { ffi::dynarmic_create(&cb, thumb_only, model == Model::CortexR5F) };
+        let code_cache_bytes = translated_code_megabytes.map_or(0, TranslatedCodeMegabytes::bytes);
+        let inst = unsafe {
+            ffi::dynarmic_create(&cb, thumb_only, model == Model::CortexR5F, code_cache_bytes)
+        };
         if inst.is_null() {
             return Err("failed to create Dynarmic JIT instance".into());
         }
@@ -6430,6 +6446,14 @@ impl Cpu for Core {
             ("loop_clock_poll_instructions", self.loops.clock_poll.get()),
             ("projected_mmio_reads", self.shared.projected_reads.get()),
         ]);
+        if self.model == Model::CortexA7 {
+            counters.insert("translated_code_bytes", unsafe {
+                ffi::dynarmic_code_cache_bytes(self.inst)
+            } as u64);
+            counters.insert("block_translations", unsafe {
+                ffi::dynarmic_block_translations(self.inst)
+            });
+        }
         if self.model == Model::CortexM4 {
             counters.insert("mprofile_batches", self.thumb_batches.get());
         }

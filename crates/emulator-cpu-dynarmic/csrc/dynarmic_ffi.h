@@ -74,7 +74,11 @@ typedef struct DynarmicMemoryControl {
 
 typedef struct DynarmicInstance DynarmicInstance;
 
-DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile);
+// Zero leaves the JIT's default code cache size in place.
+DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile,
+                                 size_t code_cache_bytes);
+size_t dynarmic_code_cache_bytes(const DynarmicInstance* inst);
+uint64_t dynarmic_block_translations(const DynarmicInstance* inst);
 void dynarmic_destroy(DynarmicInstance* inst);
 
 void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value);

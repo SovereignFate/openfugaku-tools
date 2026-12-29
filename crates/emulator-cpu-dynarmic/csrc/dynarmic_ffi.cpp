@@ -495,6 +495,7 @@ struct DynarmicInstance {
     size_t fastmem_size = 0;
 
     UserConfig conf;
+    uint64_t block_translations = 0;
     const volatile uint8_t* store_guard = nullptr;
     bool observe_stores = false;
     bool guard_transfer_pending = false;
@@ -932,7 +933,10 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         }
         return true;
     }
-    if (entry) compiled_multiple_transfer = false;
+    if (entry) {
+        ++instance->block_translations;
+        compiled_multiple_transfer = false;
+    }
     // The descriptor, not the instance, says how this block is cut: it is
     // what the block is cached and linked under.
     const bool single = ((ir.block.Location().Value() >> 35) & single_blocks_context) != 0;
@@ -1249,7 +1253,8 @@ void UserCallbacksImpl::ExceptionRaised(VAddr pc, Exception exception) {
 
 extern "C" {
 
-DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile) {
+DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile,
+                                 size_t code_cache_bytes) {
     auto inst = std::make_unique<DynarmicInstance>();
     inst->callbacks = *callbacks;
     inst->thumb_only = thumb_only;
@@ -1258,6 +1263,9 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     inst->cp15_impl = std::make_shared<CP15Impl>(inst.get(), rprofile);
 
     UserConfig conf;
+    if (code_cache_bytes != 0) {
+        conf.code_cache_size = code_cache_bytes;
+    }
     conf.callbacks = inst->callbacks_impl.get();
     conf.global_monitor = &inst->monitor;
     conf.arch_version = ArchVersion::v7;
@@ -1339,6 +1347,14 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     inst->conf = conf;
     inst->jit = std::make_unique<Jit>(inst->conf);
     return inst.release();
+}
+
+size_t dynarmic_code_cache_bytes(const DynarmicInstance* inst) {
+    return inst->conf.code_cache_size;
+}
+
+uint64_t dynarmic_block_translations(const DynarmicInstance* inst) {
+    return inst->block_translations;
 }
 
 void dynarmic_set_owner_exclusives(DynarmicInstance* inst, bool enabled) {

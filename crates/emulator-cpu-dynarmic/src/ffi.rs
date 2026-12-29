@@ -115,7 +115,10 @@ unsafe extern "C" {
         callbacks: *const DynarmicCallbacks,
         thumb_only: bool,
         rprofile: bool,
+        code_cache_bytes: usize,
     ) -> *mut DynarmicInstance;
+    pub fn dynarmic_code_cache_bytes(inst: *const DynarmicInstance) -> usize;
+    pub fn dynarmic_block_translations(inst: *const DynarmicInstance) -> u64;
     pub fn dynarmic_destroy(inst: *mut DynarmicInstance);
     pub fn dynarmic_set_translation_context(inst: *mut DynarmicInstance, value: u32);
     pub fn dynarmic_set_single_blocks(inst: *mut DynarmicInstance, enabled: bool);

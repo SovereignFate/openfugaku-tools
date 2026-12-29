@@ -341,6 +341,97 @@ mod tests {
     use fujimod_emulator_cpu::ExecutionPolicy;
     use serde_json::json;
 
+    #[cfg(all(
+        feature = "dynarmic",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn clearing_the_translated_code_store_preserves_a7_execution() {
+        use fujimod_emulator_cpu::code::TranslatedCodeMegabytes;
+
+        // A long sequence of loads and adds, then BX r3 back to its start.
+        // No writes, invalidations or changes of translation context. Each
+        // core accumulates a different value from its own word in shared RAM.
+        const LAP: u64 = 262144;
+        const PREFIX: u64 = 16384;
+        let mut code = [0xe5912000u32.to_le_bytes(), 0xe0800002u32.to_le_bytes()]
+            .concat()
+            .repeat((LAP / 2 - 1) as usize);
+        code.extend(0xe2800001u32.to_le_bytes()); // ADD r0, r0, #1
+        code.extend(0xe12fff13u32.to_le_bytes()); // BX r3
+        let run = |size: Option<TranslatedCodeMegabytes>| {
+            let graph: factory::Graph = serde_json::from_value(json!({
+                "processors": (0..4).map(|core| json!({
+                    "model":"cortex-a7", "cpu_backend":"dynarmic", "released":true,
+                    "mprofile":null, "rprofile":null,
+                    "registers":[["Pc",4096],["Pstate",0xd3],[{"Arm32":{"R":1}},core*4],[{"Arm32":{"R":3}},4096]]
+                })).collect::<Vec<_>>(),
+                "ram":[{"base":0,"size":0x200000}],
+                "mappings":(0..4).map(|core|json!({"core":core,"address":0,"physical":0,"size":0x200000,"permissions":7})).collect::<Vec<_>>(),
+                "dma_mappings":[{"address":0,"physical":0,"size":0x200000,"permissions":3}],
+                "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+            })).unwrap();
+            let mut options = factory::Options::new(RunEngine::Unicorn);
+            if let Some(size) = size {
+                options = options.with_translated_code_megabytes(size);
+            }
+            let mut board = graph.build(options, Bus::new(Mode::Strict), None).unwrap();
+            board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            for core in 0..4 {
+                board
+                    .configure_armv7a(
+                        core,
+                        Config {
+                            mpidr: 0x80000000 | core as u32,
+                            configuration_base: 0xffff0000,
+                            cycles_per_tick: 1,
+                            cache_sizes: None,
+                        },
+                    )
+                    .unwrap();
+                board
+                    .write_physical(core as u64 * 4, &(core as u32 + 1).to_le_bytes())
+                    .unwrap();
+                let counters = board.cpu(core).unwrap().exit_counters().unwrap();
+                assert_eq!(
+                    counters["translated_code_bytes"],
+                    size.map_or(128 << 20, TranslatedCodeMegabytes::bytes) as u64
+                );
+            }
+            board.write_physical(4096, &code).unwrap();
+            board.run_for_instructions(LAP * 4, 4096).unwrap();
+            assert_eq!(board.instruction_counts(), [LAP; 4]);
+            let before = board.exit_counters();
+            board.run_for_instructions(PREFIX * 4, 4096).unwrap();
+            let mut registers = Vec::new();
+            for (core, counters) in before.into_iter().enumerate() {
+                // The prefix was already translated. Only a capacity clear
+                // can force its translation again on this second visit.
+                let after = board.cpu(core).unwrap().exit_counters().unwrap();
+                let repeated =
+                    after["block_translations"] - counters.unwrap()["block_translations"];
+                assert_eq!(
+                    repeated > 0,
+                    size.is_some(),
+                    "core {core}: {repeated} new translations"
+                );
+                for reg in arm::CORE.into_iter().chain([Register::Pstate]) {
+                    registers.push(board.read_register(core, reg).unwrap());
+                }
+                assert_eq!(
+                    board.read_register(core, arm::CORE[0]).unwrap(),
+                    ((LAP + PREFIX) / 2 - 1) * (core as u64 + 1) + 1
+                );
+            }
+            (registers, board.instruction_counts(), board.now())
+        };
+        assert_eq!(
+            run(Some(TranslatedCodeMegabytes::new(8).unwrap())),
+            run(None)
+        );
+    }
+
     #[test]
     fn relocated_a7_code_observes_each_core_identity_cache_ids_and_guest_time_then_waits() {
         let processors: Vec<_> = (0..2)
