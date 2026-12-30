@@ -1,5 +1,8 @@
 //! XP5 polled SPI controller. GPIO selection routes wire frames to attached
 //! parts; FIFO readiness follows serial clock edges on the guest timeline.
+//! A polled controller publishes no interrupt line, but keeps the PL022
+//! register block's 16- and 32-bit access widths, so a companion that runs
+//! its SSP with halfword accesses is modeled like the generic peer.
 use fujimod_emulator_devices::bus::FastReadWord;
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::xp5::pins::SharedPins;
@@ -520,7 +523,7 @@ impl Device for Spi {
         Some(self)
     }
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
-        if size != 4 {
+        if !matches!(size, 2 | 4) {
             cx.unmodeled();
             return 0;
         }
@@ -547,7 +550,7 @@ impl Device for Spi {
         }
     }
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
-        if size != 4 {
+        if !matches!(size, 2 | 4) {
             cx.unmodeled();
             return;
         }
@@ -1020,5 +1023,44 @@ mod tests {
         assert!(cx.refusal().unwrap().contains("unsupported SPI register"));
         write(&mut spi, &mut host, 0x24, 0);
         assert!(host.irqs.is_empty());
+    }
+    /// The X-Processor 5 arm companion configures and polls SSP5 with 16-bit
+    /// register accesses, like the generic PL022 peer accepts. A halfword read
+    /// of the status register must return the same value as the word read and
+    /// must not refuse.
+    /// Camera run: `unmodeled MMIO read2 at 0xff91500c, CPU4 PC=0x3904`.
+    #[test]
+    fn halfword_register_accesses_match_the_word_accesses() {
+        let (mut spi, mut gpio, mut host) = fixture(false);
+        pins(&mut gpio, &mut host, false, true);
+        for (offset, word) in [(0u64, 15u64), (0x10, 6), (4, 10)] {
+            let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+            spi.write(&mut cx, BASE + offset, 2, word);
+            assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+        }
+        for (offset, expected) in [(0u64, 15u64), (4, 10), (0x10, 6)] {
+            let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+            assert_eq!(spi.read(&mut cx, BASE + offset, 2), expected);
+            assert!(cx.refusal().is_none());
+            let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+            assert_eq!(spi.read(&mut cx, BASE + offset, 4), expected);
+        }
+        let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+        assert_eq!(spi.read(&mut cx, BASE + 0xc, 2), 3);
+        assert!(cx.refusal().is_none());
+        // A halfword status poll reports busy while shifting and the received
+        // word afterwards, exactly like the word read.
+        write(&mut spi, &mut host, 8, 0x2280);
+        let at = spi.next_deadline(host.now).unwrap();
+        host.now = at - 1;
+        let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+        assert_eq!(spi.read(&mut cx, BASE + 0xc, 2), u64::from(STATUS_BUSY));
+        assert!(cx.refusal().is_none());
+        host.now = at;
+        let token = spi.state.generation;
+        spi.event(&mut Cx::new(&mut host, 4, 0x3904, 6), token);
+        let mut cx = Cx::new(&mut host, 4, 0x3904, 6);
+        assert_eq!(spi.read(&mut cx, BASE + 0xc, 2), 7);
+        assert!(cx.refusal().is_none());
     }
 }
