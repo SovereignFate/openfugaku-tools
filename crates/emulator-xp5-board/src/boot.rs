@@ -4469,6 +4469,30 @@ mod tests {
     }
 
     #[test]
+    fn gfx_ssp5_is_a_generic_window_with_its_declared_dma_requests() {
+        use super::{catalog_dram, device_windows};
+        use fujimod_catalog_resolution::ResolvedConfiguration;
+
+        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+        let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
+        let spi = windows
+            .iter()
+            .find(|window| window.base == 0xff91_5000)
+            .unwrap();
+        // spi5 stays generic (not polled), so its block's DMA requests reach the
+        // window and the unobserved-interrupt flag absorbs its IMSC write.
+        assert_eq!(spi.kind, "pl022");
+        assert_eq!(spi.options["receive_request"].as_integer(), Some(10));
+        assert_eq!(spi.options["transmit_request"].as_integer(), Some(11));
+        assert_eq!(
+            spi.options["companion_irq_unconnected"].as_bool(),
+            Some(true)
+        );
+        // No endpoint is declared for spi5 in the body, so the wire stays unconnected.
+        assert_eq!(spi.options["wire"]["kind"].as_str(), Some("unconnected"));
+    }
+
+    #[test]
     fn companion_backend_uses_available_dynarmic_and_preserves_overrides() {
         use super::{RunCpuBackend, companion_backend};
 

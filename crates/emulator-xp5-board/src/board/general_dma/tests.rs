@@ -551,6 +551,131 @@ fn ssp_instance_with_an_unconnected_interrupt_output_unmasks_without_driving_a_l
 }
 
 #[test]
+fn the_gfx_ssp5_receive_request_backs_the_companion_channel_enable() {
+    // Camera run (strict boot, tick 114467788 ns) refused the companion's write of
+    // 0x10309011 to XDMAC bank 5 lane 1 (channel 11) at 0xff935058:
+    // "unmodeled MMIO write4 at 0xff935058, CPU4 PC=0x21d64 value=0x10309011:
+    //  XDMAC request has no connected peripheral; request=10".
+    // Request 10 is the GFX100 II SPI5 receive line. Declaring spi5 a generic PL022
+    // window connects requests 10 (receive) and 11 (transmit), so the same write
+    // is accepted.
+    let wire = json!({"kind":"gpio-selected","endpoints":[
+        {"select":{"port":12,"pin":8,"active_high":false},"part":{"kind":"bis-configuration-registers","revision":[0,0],"samples":[0,0],"idle_high":false}}
+    ]});
+    let pins = Pins::shared();
+    let mut graph = DeviceGraph::new();
+    graph
+        .register(
+            GPIO,
+            0x1000,
+            Box::new(Gpio::new(GPIO, pins.clone(), false, vec![]).unwrap()),
+        )
+        .unwrap();
+    let windows = ssp5_windows(json!({
+        "source_hz":48000000,"ticks_per_second":1000000000,
+        "receive_request":10,"transmit_request":11,
+        "companion_irq_unconnected":true,"wire":wire}));
+    register_all(
+        &mut graph,
+        &windows,
+        Some(4),
+        pins,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let mut f = Fixture {
+        graph,
+        host: RecordingHost {
+            ram: vec![0; 0x2000],
+            ..Default::default()
+        },
+    };
+    for (offset, value) in [(0, 0xc7), (0x10, 6), (0x24, 3), (4, 0xa)] {
+        f.write(0xff915000 + offset, value);
+    }
+    // Bank 5 lane 0 carries request 11 (transmit), lane 1 request 10 (receive).
+    f.write(0xff90e514, 0x01010a0b);
+    f.write(DMA, 0x10000000);
+    // Channel 11 (lane 1) receives from the SPI data register, as the camera programs it.
+    for (offset, value) in [
+        (0x10, 0),
+        (0x14, 0xff915008),
+        (0x18, 0x1100),
+        (0x1c, 4),
+        (0x20, 0),
+        (0x24, 0),
+    ] {
+        f.write(DMA + 0x30 + offset, value);
+    }
+    // The frontier write at 0xff935058 is lane 1's control register and must be
+    // accepted now that request 10 reaches the SPI5 port.
+    f.write(DMA + 0x58, 0x10309011);
+}
+
+#[test]
+fn ssp5_without_its_receive_request_refuses_the_same_channel_enable() {
+    // The same frontier write with spi5's receive request absent: no connected
+    // peripheral for request 10, exactly the camera refusal.
+    let wire = json!({"kind":"gpio-selected","endpoints":[
+        {"select":{"port":12,"pin":8,"active_high":false},"part":{"kind":"bis-configuration-registers","revision":[0,0],"samples":[0,0],"idle_high":false}}
+    ]});
+    let pins = Pins::shared();
+    let mut graph = DeviceGraph::new();
+    graph
+        .register(
+            GPIO,
+            0x1000,
+            Box::new(Gpio::new(GPIO, pins.clone(), false, vec![]).unwrap()),
+        )
+        .unwrap();
+    let windows = ssp5_windows(json!({
+        "source_hz":48000000,"ticks_per_second":1000000000,"wire":wire}));
+    register_all(
+        &mut graph,
+        &windows,
+        Some(4),
+        pins,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let mut f = Fixture {
+        graph,
+        host: RecordingHost {
+            ram: vec![0; 0x2000],
+            ..Default::default()
+        },
+    };
+    for (offset, value) in [(0, 0xc7), (0x10, 6), (0x24, 3), (4, 0xa)] {
+        f.write(0xff915000 + offset, value);
+    }
+    f.write(0xff90e514, 0x01010a0b);
+    f.write(DMA, 0x10000000);
+    for (offset, value) in [
+        (0x10, 0),
+        (0x14, 0xff915008),
+        (0x18, 0x1100),
+        (0x1c, 4),
+        (0x20, 0),
+        (0x24, 0),
+    ] {
+        f.write(DMA + 0x30 + offset, value);
+    }
+    let id = f.graph.at(DMA).unwrap();
+    let mut cx = Cx::new(&mut f.host, 4, 0x21d64, id);
+    f.graph.nodes[id]
+        .device
+        .write(&mut cx, DMA + 0x58, 4, 0x10309011);
+    assert!(
+        cx.refusal()
+            .is_some_and(|r| r.contains("no connected peripheral; request=10")),
+        "{:?}",
+        cx.refusal()
+    );
+}
+
+#[test]
 fn a53_irq_base_adds_one_gic_spi_per_channel_beside_the_companion_line() {
     let f = Fixture::new();
     let bank0 = f.graph.at(0xff930000).unwrap();

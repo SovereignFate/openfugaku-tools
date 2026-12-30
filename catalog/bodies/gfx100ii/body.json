@@ -55,7 +55,7 @@
       "limits": [
         "GPIO 9.4's physical role and the GFX power-controller supply binding are unverified. Removing the inherited X-S20 latch assumption does not establish GFX power-off, wake or power-cycle behavior.",
         "SPI2 power-controller wiring is stock-code evidence: reset descriptor 0xfd38 and application descriptor 0x1a13e08 name controller 2, GPIO 11.6, active high, and 8-bit words. Reset routines 0x3a84/0x3c50 implement the register-read/write frames with complemented byte-sum checksum; 0x3b00 waits on register 0 ready bit 15 and reads register 0x10, then 0x2a28 writes register 0x11. This uses the same protocol and physical select as the X-H2 power-controller model. Register reset values, part number and timings are not GFX camera measurements.",
-        "Basis: spi4, spi5 and spi8 are declared polled like the X-T5/X-S20/X-H2S/X-T50 bodies; the GFX100 II stock SSP open routine writes IMSC 0xf on spi5 (0xff915014) and spi8 (0xff918014), the same PL022 register write the X-T50 loader makes on a polled spi4 (0xff914014=0xf). The attached parts on these three blocks are not identified on the GFX100 II, so no chip select or endpoint is declared."
+        "Basis: spi4 and spi8 are declared polled like the X-T5/X-S20/X-H2S/X-T50 bodies; the GFX100 II stock SSP open routine writes IMSC 0xf on spi8 (0xff918014), the same PL022 register write the X-T50 loader makes on a polled spi4 (0xff914014=0xf). spi5 is instead a generic PL022 with an unobserved interrupt, matching the X-H2 body: its block declares DMA requests 10 (receive) and 11 (transmit), the companion's SSP5 stream points XDMAC bank 5 lane 1 at request 10, and the polled declaration leaves that request unconnected and refuses the channel-enable write at 0xff935058. The unobserved-interrupt flag absorbs the same IMSC 0xf write at 0xff915014 without a modeled line. The parts attached to spi4, spi5 and spi8 are not identified on the GFX100 II, so no chip select or endpoint is declared in the body."
       ]
     },
     "inputs": {
@@ -115,8 +115,10 @@
     "polled_serial_blocks": [
       "spi2",
       "spi4",
-      "spi5",
       "spi8"
+    ],
+    "unobserved_interrupt_blocks": [
+      "spi5"
     ],
     "serial_attachments": [
       {
