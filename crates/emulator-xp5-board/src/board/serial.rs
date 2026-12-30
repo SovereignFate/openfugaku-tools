@@ -14,6 +14,10 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct Wiring {
     source_hz: u64,
+    /// Parts a chip select routes to. A body may declare a serial block polled
+    /// before its attached part is identified, so an empty list is valid: the
+    /// engine still shifts its registers and refuses any transfer.
+    #[serde(default)]
     endpoints: Vec<Connection>,
 }
 #[derive(Deserialize)]
