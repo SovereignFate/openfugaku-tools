@@ -45,7 +45,11 @@
 //!   change the output pixel layout. The model accepts the observed nibbles 1, 2 and 3 with the
 //!   same output and refuses 0 and 4..15.
 //! * +f0 (setter 0x1361c84): a 4-bit value per frame from the parameter byte +0x1d8 / +0x230 /
-//!   +0x288 (channel 0 / 1 / 2). Live view and AF-S both write 0xb; other values are refused.
+//!   +0x288 (channel 0 / 1 / 2). X-T5 live view and AF-S write 0xb. GFX 100 II
+//!   2.51 writes 0xa through 0x1456724 on both packed live-view channels,
+//!   with two bytes per pixel at minimum pitch on channel 0. The model
+//!   accepts 0xa only with that run's format and transfer controls; the
+//!   physical meaning of bit 0 is not established.
 //!
 //! MOVRSZ (X-T5 4.31 0xff982000, driver 0x2c4419c..0x2c44e64, logical IRQ 0x6e = INTID 200).
 //! The parameter block of set 0x2c44264 (static evidence) programs:
@@ -318,7 +322,8 @@ impl Work {
             // Output format +08 bits 1..0 (setter 0x13609d8): 0 is packed 4:2:2 (live view),
             // 1 is 8-bit two-plane 4:2:0 with the Cb,Cr plane at +c8/+cc (the FHD movie
             // encoder feed). Other formats are refused.
-            let format = self.state.r(8) & 3;
+            let control = self.state.r(8);
+            let format = control & 3;
             // +d8 bits 3..0: 1 in live view, 2 or 3 after S1 (module notes); same output.
             let d8 = self.state.r(0xd8);
             // The addresses latched at the frame start (module notes).
@@ -327,7 +332,12 @@ impl Work {
                 Some(latched) if latched[0] != 0 || latched[1] != 0 => latched,
                 _ => current,
             };
-            if self.state.r(0xf0) != 0xb
+            let mode_supported = match self.state.r(0xf0) {
+                0xb => true,
+                0xa => control == 0x100 && d8 == 0x10030001,
+                _ => false,
+            };
+            if !mode_supported
                 || d8 & !0xf != 0x10030000
                 || !matches!(d8 & 0xf, 1..=3)
                 || self.state.r(0x18) & !0x07ff07ff != 0
@@ -1234,6 +1244,38 @@ mod tests {
         assert!(host.ram.iter().all(|v| *v == 0x55));
         assert!(!host.irqs.contains(&(171, true)));
         assert_eq!(work.save()["state"]["frames"], 0);
+    }
+
+    #[test]
+    fn movdc_mode_a_only_completes_the_observed_packed_transfer() {
+        for (control, transfer, supported) in [
+            (0x100, 0x10030001, true),
+            (0x101, 0x10030001, false),
+            (0x100, 0x10030002, false),
+        ] {
+            let mut work = Work::movdc(BASE, 1000, 96).unwrap();
+            let mut host = RecordingHost {
+                ram_base: 0x1_0000_0100,
+                ram: vec![0x55; 160],
+                ..Default::default()
+            };
+            let mut cx = Cx::new(&mut host, 0, 0, 0);
+            work.write(&mut cx, BASE + 8, 4, control);
+            setup(&mut work, &mut host, 0xa);
+            let mut cx = Cx::new(&mut host, 0, 0, 0);
+            work.write(&mut cx, BASE + 0xd8, 4, transfer);
+            host.now = 1_000_000;
+            let mut cx = Cx::new(&mut host, 0, 0, 0);
+            work.advance(&mut cx);
+            assert_eq!(cx.refusal().is_none(), supported);
+            assert_eq!(host.irqs.contains(&(171, true)), supported);
+            if supported {
+                assert_eq!(&host.ram[16..32], &[96, 96, 128, 128].repeat(4));
+                assert_eq!(&host.ram[32..40], &[0x55; 8]);
+            } else {
+                assert!(host.ram.iter().all(|byte| *byte == 0x55));
+            }
+        }
     }
 }
 

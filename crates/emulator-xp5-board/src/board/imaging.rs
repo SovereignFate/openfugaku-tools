@@ -220,28 +220,29 @@ pub fn register_all(
         if window.base != 0xff948000 || window.size != 0x1000 {
             return Err("invalid imaging sensor window".into());
         }
-        bus.register(
+        let mut command = sensor::Command::new(
             window.base,
-            window.size,
-            Box::new({
-                let command = sensor::Command::new(
-                    window.base,
-                    sensor.clone(),
-                    ticks(&window.options, "command_latency_us")?,
-                )?;
-                // Bring-up option: unmodeled words of the window keep their last write.
-                if window
-                    .options
-                    .get("retain_words")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    command.with_retained_window()
-                } else {
-                    command
-                }
-            }),
+            sensor.clone(),
+            ticks(&window.options, "command_latency_us")?,
         )?;
+        let single_read = "single_read_descriptor";
+        if let Some(value) = window.options.get(single_read)
+            && value
+                .as_bool()
+                .ok_or_else(|| format!("imaging-sensor {single_read} must be a boolean"))?
+        {
+            command = command.with_single_read_descriptor();
+        }
+        // Bring-up option: unmodeled words of the window keep their last write.
+        if window
+            .options
+            .get("retain_words")
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            command = command.with_retained_window();
+        }
+        bus.register(window.base, window.size, Box::new(command))?;
     }
     for window in windows
         .iter()
@@ -833,6 +834,52 @@ mod tests {
             .options
             .insert("read_gate".into(), toml::Value::Boolean(false));
         let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+        assert!(
+            register_all(
+                &mut DeviceGraph::new(),
+                &windows,
+                &pins,
+                None,
+                Default::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sensor_single_read_descriptor_is_opt_in() {
+        const SENSOR: u64 = 0xff948000;
+        let pins = fujimod_emulator_devices::xp5::pins::Pins::shared();
+        for selected in [None, Some(false), Some(true)] {
+            let mut windows = crate::boot::xt5_windows(&["imaging-sensor"]);
+            if let Some(selected) = selected {
+                windows[0].options.insert(
+                    "single_read_descriptor".into(),
+                    toml::Value::Boolean(selected),
+                );
+            }
+            let mut graph = DeviceGraph::new();
+            register_all(&mut graph, &windows, &pins, None, Default::default()).unwrap();
+            let index = graph.at(SENSOR).unwrap();
+            let command = &mut graph.nodes[index].device;
+            let mut host = RecordingHost {
+                ram: vec![0x82, 0, 0x12, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            let mut cx = Cx::new(&mut host, 0, 0, index);
+            for (offset, value) in [(0x208, 0x30401), (0x210, 0), (0x218, 8), (0x204, 1)] {
+                command.write(&mut cx, SENSOR + offset, 4, value);
+            }
+            assert_eq!(cx.refusal().is_none(), selected == Some(true));
+            assert_eq!(
+                command.next_deadline(host.now).is_some(),
+                selected == Some(true)
+            );
+        }
+        let mut windows = crate::boot::xt5_windows(&["imaging-sensor"]);
+        windows[0]
+            .options
+            .insert("single_read_descriptor".into(), toml::Value::Integer(1));
         assert!(
             register_all(
                 &mut DeviceGraph::new(),

@@ -287,6 +287,14 @@ mod tests {
     }
 
     #[test]
+    fn gfx100ii_shooting_buffer_is_a_separate_dram_window() {
+        let state = BootState::for_firmware("gfx100ii-251", None).unwrap();
+        let memory = state.memory().unwrap();
+        assert_eq!(memory.dram_end_from(0).unwrap(), 0xc000_0000);
+        assert_eq!(memory.dram_end_from(0xd960_0000).unwrap(), 0xdaa0_0000);
+    }
+
+    #[test]
     fn only_the_xh2s_declares_imaging_ram_and_it_holds_both_still_buffers() {
         for bundled in super::BUNDLED {
             let state = BootState::for_firmware(bundled.firmware, None).unwrap();

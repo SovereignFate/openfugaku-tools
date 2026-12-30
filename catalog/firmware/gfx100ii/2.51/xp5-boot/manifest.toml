@@ -24,6 +24,14 @@ base = 0x80000000
 size = 0x40000000
 dram = true
 
+# Stock 2.51's buffer descriptor at 0x31c3d78 declares this 20 MiB window.
+# The firmware starts clearing it on entry to shooting mode. Back only the
+# declared window; the capacity and backing of the surrounding space are unknown.
+[[ram]]
+base = 0xd9600000
+size = 0x1400000
+dram = true
+
 # The second and third DRAM ports the drain selector names. Their size is UNVERIFIED for the
 # GFX 100 II; each is modeled as 1 GiB of RAM, so the
 # drains at 0x1c0000000 and 0x2c0000000 read RAM and those drains are not built.
@@ -58,6 +66,13 @@ size = 0x1a0000
 [[ram]]
 base = 0xff800000
 size = 0x40000
+
+# On entry to shooting mode, the stock sensor driver submits format 0x30401
+# at 0xff948208 for an aligned eight-byte register read.
+[[window_options]]
+base = 0xff948000
+[window_options.set]
+single_read_descriptor = true
 
 # SD-interface slots. Slot 1 is the CFexpress socket and slot 2 the SD card socket
 # (catalog/bodies/gfx100ii/body.json storage_slots); both read as empty here, and the run input
