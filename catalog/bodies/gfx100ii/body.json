@@ -12,7 +12,7 @@
           "device": {
             "model": "xp5_gpio",
             "pad_model": "data-latch",
-            "basis": "GFX 100 II 2.51 stock reset-stage code at 0x28e8 constructs pin 0x90004 and passes zero to 0x72a0. The GPIO helper writes mask 0x00100000 to port 9 data at 0xff907240 through 0x7e7c. The stock power-cut function at 0x14754e8 instead passes one for this pin at 0x1475588, through the same masked-data semantics at 0x147615c. Thus the shared X-S20 active-high hold assumption on GPIO 9.4 is not established for GFX and falsely cuts supply during stock initialization. Keep the GPIO register and pad model without inheriting that unverified supply connection, as the X-T50 body does; no GFX supply polarity or alternate power-controller binding is claimed."
+            "basis": "GFX 100 II 2.51 stock reset-stage code at 0x28e8 constructs pin 0x90004 and passes zero to 0x72a0. The GPIO helper writes mask 0x00100000 to port 9 data at 0xff907240 through 0x7e7c. Under the shared X-S20 active-high hold assumption that zero write cuts supply during stock initialization, so the inherited hold cannot be right for this body: keep the GPIO register and pad model without that supply connection, as the X-T50 body does. GPIO 9.9 is a better supply-hold candidate, because the reset stage drives it high (0x2960) and the stock power-cut function drives it low (0x1475620), though that does not prove the wiring. No GFX supply polarity or power-controller binding is claimed."
           }
         },
         {
@@ -99,7 +99,17 @@
           "kind": "clock",
           "part_id": "power-controller",
           "seconds": 0,
-          "valid": false
+          "valid": false,
+          "registers": [
+            {
+              "register": 0,
+              "value": 33280
+            },
+            {
+              "register": 16,
+              "value": 2
+            }
+          ]
         }
       ],
       "timings": []

@@ -4466,6 +4466,12 @@ mod tests {
         assert_eq!(select["pin"].as_integer(), Some(6));
         assert_eq!(select["active_high"].as_bool(), Some(true));
         assert_eq!(endpoint["part"]["kind"].as_str(), Some("power-controller"));
+        // The ready wait at 0x3ba0 loops until register 0 bit 15 is set and then
+        // reads register 0x10, so the body declares the same ready pair as the
+        // X-H2S, X-E5 and X-M5 records: 0x8200 and 2.
+        let registers = endpoint["part"]["registers"].as_table().unwrap();
+        assert_eq!(registers["0"].as_integer(), Some(0x8200));
+        assert_eq!(registers["10"].as_integer(), Some(2));
     }
 
     /// The GFX100 II reset stage opens SSP7 (`0xff917000`) and writes the data
