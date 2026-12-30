@@ -888,6 +888,72 @@ mod tests {
                 .contains("exactly one selected endpoint")
         );
     }
+    /// The GFX100 II reset stage opens SSP8 (`0xff918000`) as a polled peer: it
+    /// writes control `0xf`, enable, divider `0x18`, clears the causes, drives
+    /// GPIO 15.11 low (masked write `0x08000000`), enables again, clears the
+    /// receive FIFO, then writes the command word `0xf` to `0xff918008`. The
+    /// select line and 16-bit mode-0 frame match the X-H2 body's
+    /// serial-command-16-read on spi8. Before the GFX body declared that peer
+    /// the transfer refused with no selected endpoint.
+    /// Camera run: strict boot refuses `SPI requires exactly one selected
+    /// endpoint, found []` at tick 147996975, CPU3 `PC=0x5dd60`,
+    /// `LR=0x1471858`, writing `0xf` to `0xff918008`.
+    #[test]
+    fn gfx100ii_ssp8_selects_its_declared_serial_command_peer() {
+        use fujimod_emulator_parts_io::serial_command_registers::{CommandRegisters, Wiring};
+        const SSP8: u64 = 0xff918000;
+        let shared = Pins::shared();
+        let mut gpio = Gpio::new(0xff907000, shared.clone(), false, vec![]).unwrap();
+        let mut host = RecordingHost::default();
+        let part = CommandRegisters::new(Wiring {
+            bits: 16,
+            mode: 0,
+            read_flag: Some(0x8000),
+            data_words: Some(1),
+            miso_high: false,
+        })
+        .unwrap();
+        let mut spi = Spi::new(
+            SSP8,
+            shared,
+            48_000_000,
+            vec![Attachment::new(
+                Select {
+                    port: 15,
+                    pin: 11,
+                    active_high: false,
+                },
+                Box::new(part),
+            )],
+        )
+        .unwrap();
+        for (offset, word) in [(0u64, 0xfu64), (4, 8), (0x10, 0x18), (0x24, 0), (0x14, 0xf)] {
+            let mut cx = Cx::new(&mut host, 3, 0x1471858, 6);
+            spi.write(&mut cx, SSP8 + offset, 4, word);
+            assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+        }
+        // The reset stage drives GPIO 15.11 low to select the part.
+        let mut cx = Cx::new(&mut host, 3, 0x1475f84, 6);
+        gpio.write(&mut cx, 0xff9073c0, 4, 0x0800_0000);
+        assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+        for (offset, word) in [(4u64, 0xau64), (0x20, 3), (0x20, 3)] {
+            let mut cx = Cx::new(&mut host, 3, 0x1471858, 6);
+            spi.write(&mut cx, SSP8 + offset, 4, word);
+            assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+        }
+        // The command word that refused before the peer was declared.
+        let mut cx = Cx::new(&mut host, 3, 0x1471858, 6);
+        spi.write(&mut cx, SSP8 + 8, 4, 0xf);
+        assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+        let at = spi.next_deadline(host.now).unwrap();
+        host.now = at;
+        let token = spi.state.generation;
+        spi.event(&mut Cx::new(&mut host, 3, 0x1471858, 6), token);
+        assert_eq!(
+            spi.save()["endpoints"][0]["state"]["registers"]["command"],
+            json!(0xf)
+        );
+    }
     #[test]
     fn invalid_modes_words_and_selects_refuse_without_data_or_deadlines() {
         let (mut spi, mut gpio, mut host) = fixture(false);

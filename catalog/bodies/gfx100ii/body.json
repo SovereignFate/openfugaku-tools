@@ -55,7 +55,7 @@
       "limits": [
         "GPIO 9.4's physical role and the GFX power-controller supply binding are unverified. Removing the inherited X-S20 latch assumption does not establish GFX power-off, wake or power-cycle behavior.",
         "SPI2 power-controller wiring is stock-code evidence: reset descriptor 0xfd38 and application descriptor 0x1a13e08 name controller 2, GPIO 11.6, active high, and 8-bit words. Reset routines 0x3a84/0x3c50 implement the register-read/write frames with complemented byte-sum checksum; 0x3b00 waits on register 0 ready bit 15 and reads register 0x10, then 0x2a28 writes register 0x11. This uses the same protocol and physical select as the X-H2 power-controller model. Register reset values, part number and timings are not GFX camera measurements.",
-        "Basis: spi4 and spi8 are declared polled like the X-T5/X-S20/X-H2S/X-T50 bodies; the GFX100 II stock SSP open routine writes IMSC 0xf on spi8 (0xff918014), the same PL022 register write the X-T50 loader makes on a polled spi4 (0xff914014=0xf). spi5 is instead a generic PL022 with an unobserved interrupt, matching the X-H2 body: its block declares DMA requests 10 (receive) and 11 (transmit), the companion's SSP5 stream points XDMAC bank 5 lane 1 at request 10, and the polled declaration leaves that request unconnected and refuses the channel-enable write at 0xff935058. The unobserved-interrupt flag absorbs the same IMSC 0xf write at 0xff915014 without a modeled line. The parts attached to spi4, spi5 and spi8 are not identified on the GFX100 II, so no chip select or endpoint is declared in the body."
+        "Basis: spi4 and spi8 are declared polled like the X-T5/X-S20/X-H2S/X-T50 bodies; the GFX100 II stock SSP open routine writes IMSC 0xf on spi8 (0xff918014), the same PL022 register write the X-T50 loader makes on a polled spi4 (0xff914014=0xf). spi5 is instead a generic PL022 with an unobserved interrupt, matching the X-H2 body: its block declares DMA requests 10 (receive) and 11 (transmit), the companion's SSP5 stream points XDMAC bank 5 lane 1 at request 10, and the polled declaration leaves that request unconnected and refuses the channel-enable write at 0xff935058. The unobserved-interrupt flag absorbs the same IMSC 0xf write at 0xff915014 without a modeled line. The parts attached to spi4 and spi5 are not identified on the GFX100 II, so neither declares a chip select or endpoint. The spi8 part is declared as serial-command-16-read: the reset descriptor table at 0x1a13aa8 (row 2, 0x1a13b08) names controller 8, select 0xf000b (GPIO 15.11), mode 0, divider 24 and 16-bit words, matching the strict-boot write of IMSC 0xf then data 0xf to 0xff918008 with GPIO 15.11 driven low; this is the same controller, select line and 16-bit mode-0 frame the X-H2 body attaches to serial-command-16-read on spi8, and the X-S20 loader maps the same IMSC-then-data-word pattern to serial-command-16-read on a polled controller."
       ]
     },
     "inputs": {
@@ -126,6 +126,12 @@
         "controller_id": "spi2",
         "connection_id": "power-controller-spi2-bus",
         "select_connection_id": "power-controller-spi2-select"
+      },
+      {
+        "part_id": "serial-command-16-read",
+        "controller_id": "spi8",
+        "connection_id": "serial-command-16-read-spi8-bus",
+        "select_connection_id": "serial-command-16-read-spi8-select"
       }
     ],
     "bus_drain": [
@@ -189,12 +195,29 @@
           "active_level": true
         }
       ]
+    },
+    {
+      "id": "serial-command-16-read-spi8-bus",
+      "kind": "control"
+    },
+    {
+      "id": "serial-command-16-read-spi8-select",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 15,
+          "pin": 11,
+          "active_level": false
+        }
+      ]
     }
   ],
   "parts": [
     "power-controller",
     "gfx100ii-serial-nor",
-    "gfx100ii-image-sensor"
+    "gfx100ii-image-sensor",
+    "serial-command-16-read"
   ],
   "wiring": [
     {
