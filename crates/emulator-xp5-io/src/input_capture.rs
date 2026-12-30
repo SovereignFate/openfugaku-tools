@@ -1193,7 +1193,11 @@ mod tests {
             .transmit_port(1)
             .lock()
             .unwrap()
-            .transmit(now, 4, 0x78c1_0000 | u64::from(0x8000 | (1u16.reverse_bits() >> 7)))
+            .transmit(
+                now,
+                4,
+                0x78c1_0000 | u64::from(0x8000 | (1u16.reverse_bits() >> 7)),
+            )
             .unwrap();
         let saved = capture.checkpoint().unwrap();
         let mut fresh = InputCapture::new(BASE, 5)

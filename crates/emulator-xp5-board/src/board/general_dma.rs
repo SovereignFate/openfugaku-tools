@@ -244,7 +244,11 @@ pub fn register_all(
             None => InputCapture::new(w.base, channels)?,
         };
         if let Some(panel) = wiring.panel {
-            if !wiring.dma_transmit.iter().any(|t| t.channel == panel.channel) {
+            if !wiring
+                .dma_transmit
+                .iter()
+                .any(|t| t.channel == panel.channel)
+            {
                 return Err("input-capture panel channel needs a DMA transmit wire".into());
             }
             capture = capture.with_panel(panel)?;
