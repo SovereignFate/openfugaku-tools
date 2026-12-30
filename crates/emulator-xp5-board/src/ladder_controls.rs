@@ -2171,7 +2171,7 @@ pub fn panel_names(resolved: &ResolvedConfiguration) -> Result<crate::panel::Nam
         Some(control)
             if matches!(
                 body.as_str(),
-                "xt50" | "xt5" | "x100vi" | "xh2" | "xh2s" | "xs20" | "xe5" | "xm5"
+                "xt50" | "xt5" | "x100vi" | "xh2" | "xh2s" | "xs20" | "xe5" | "xm5" | "gfx100ii"
             ) =>
         {
             Some((

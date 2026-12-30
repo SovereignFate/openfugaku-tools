@@ -494,6 +494,10 @@
       "location": "top",
       "manual_page": 62,
       "short_name": "SHUTTER",
+      "connection_ids": [
+        "controls-gpio-0-0",
+        "controls-gpio-0-1"
+      ],
       "assignable": false,
       "pushable": true,
       "default_function": "Press halfway to set focus and exposure. Press fully to take a photograph.",

@@ -997,6 +997,54 @@ mod tests {
     }
 
     #[test]
+    fn gfx100ii_shutter_stages_drive_both_active_low_contacts() {
+        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+        let options = crate::ladder_controls::ladders(&resolved).unwrap().unwrap();
+        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
+        let nodes = Nodes {
+            adc: "adc".into(),
+            gpio: "gpio".into(),
+            power: ("spi".into(), 0),
+            rear_dial: None,
+            front_dial: None,
+            fn_dial: None,
+        };
+        let panel = compile(
+            &options,
+            &names,
+            &nodes,
+            &Idle {
+                adc: &[4095; 15],
+                register: &|_| Ok(0),
+                gpio: &|_| Ok(true),
+            },
+            1_000_000_000,
+        )
+        .unwrap();
+        let mut shutter = SwitchPanel::new(panel.wiring).unwrap();
+        for (position, levels) in [
+            ("released", [true, true]),
+            ("half", [false, true]),
+            ("full", [false, false]),
+            ("half", [false, true]),
+            ("released", [true, true]),
+        ] {
+            shutter = shutter.transition("shutter_button", position).unwrap();
+            let signals = shutter.signals().unwrap();
+            for (pin, high) in (0..2).zip(levels) {
+                assert!(
+                    signals.contains(&Signal::Gpio {
+                        node: "gpio".into(),
+                        pin: Pin { port: 0, pin },
+                        high,
+                    }),
+                    "{position}: GPIO 0.{pin}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn xh2s_iso_and_shutter_drive_the_active_low_contacts() {
         let switches = SwitchPanel::new(xh2s(3774).wiring).unwrap();
         let gpio = |pin, high| Signal::Gpio {
