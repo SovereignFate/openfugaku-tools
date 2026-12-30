@@ -4210,6 +4210,17 @@ mod gpio_feedback_tests {
 
     #[test]
     fn a_body_card_slot_wires_its_hosts_card_detect_pad() {
+        let gfx = resolved("gfx100ii-251");
+        assert_eq!(
+            sd_detect(&gfx).unwrap(),
+            serde_json::json!({"port": 11, "pin": 12, "active_high": false})
+        );
+        let windows = device_windows(&gfx, &super::catalog_dram(&gfx)).unwrap();
+        let second_host = windows
+            .iter()
+            .find(|window| window.kind == "sdhci" && window.base == 0xff9b_4000)
+            .unwrap();
+        assert!(!second_host.options.contains_key("detect_gpio"));
         assert_eq!(
             sd_detect(&resolved("xe5-112")).unwrap(),
             serde_json::json!({"port": 11, "pin": 12, "active_high": false})

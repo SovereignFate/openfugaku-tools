@@ -74,9 +74,9 @@ base = 0xff948000
 [window_options.set]
 single_read_descriptor = true
 
-# SD-interface slots. Slot 1 is the CFexpress socket and slot 2 the SD card socket
-# (catalog/bodies/gfx100ii/body.json storage_slots); both read as empty here, and the run input
-# supplies each slot's media. The filesystem format is the run's, as on the other bodies.
+# Modeled SD hosts, not printed socket numbers. The SD socket (marked 2) uses the first
+# host. No physical SD socket is established for the second host; CFexpress is not SD.
+# Both default to empty; the run supplies the media.
 [[sd]]
 base = 0xff9b0000
 present = false
