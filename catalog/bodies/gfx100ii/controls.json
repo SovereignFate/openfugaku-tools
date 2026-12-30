@@ -563,5 +563,72 @@
         "kind": "touch"
       }
     }
-  }
+  },
+  "ladders": [
+    {
+      "wire": {
+        "kind": "adc",
+        "channel": 5
+      },
+      "levels": 4096,
+      "basis": "The firmware reads this ADC channel at 12-bit resolution. Bands come from the firmware's factory key-band table; a body with its own valid configuration store reads its own bands. No released level is established: it is this channel's idle sample, a property of the body.",
+      "rungs": [
+        {
+          "control_id": "delete_button",
+          "band_low": 2102,
+          "band_high": 2325,
+          "sample": 2213,
+          "basis": "Band 2102..2325, derived from the firmware's factory key-band table (scanner row 25, debug key DELETE, UI event 8262, low word 0x384b, high word 0x3849); no other control on this wire accepts it. The sample is the band midpoint."
+        }
+      ]
+    },
+    {
+      "wire": {
+        "kind": "adc",
+        "channel": 6
+      },
+      "levels": 4096,
+      "basis": "The firmware reads this ADC channel at 12-bit resolution. Bands come from the firmware's factory key-band table; a body with its own valid configuration store reads its own bands. No released level is established: it is this channel's idle sample, a property of the body.",
+      "rungs": [
+        {
+          "control_id": "q_button",
+          "band_low": 2618,
+          "band_high": 3066,
+          "sample": 2842,
+          "basis": "Band 2618..3066, derived from the firmware's factory key-band table (scanner row 30, debug key K_Q, UI event 44, low word 0x38bf, high word 0x38bd); no other control on this wire accepts it. The sample is the band midpoint."
+        }
+      ]
+    },
+    {
+      "wire": {
+        "kind": "adc",
+        "channel": 8
+      },
+      "levels": 4096,
+      "basis": "The firmware reads this ADC channel at 12-bit resolution. Bands come from the firmware's factory key-band table; a body with its own valid configuration store reads its own bands. No released level is established: it is this channel's idle sample, a property of the body.",
+      "rungs": [
+        {
+          "control_id": "menu_ok_button",
+          "band_low": 2102,
+          "band_high": 2325,
+          "sample": 2213,
+          "basis": "Band 2102..2325, derived from the firmware's factory key-band table (scanner row 33, debug key EXE_M, UI event 1, low word 0x38e3, high word 0x38e1); no other control on this wire accepts it. The sample is the band midpoint."
+        },
+        {
+          "control_id": "disp_back_button",
+          "band_low": 2618,
+          "band_high": 3066,
+          "sample": 2842,
+          "basis": "Band 2618..3066, derived from the firmware's factory key-band table (scanner row 32, debug key DISP_B, UI event 9, low word 0x38eb, high word 0x38e9); no other control on this wire accepts it. The sample is the band midpoint."
+        },
+        {
+          "control_id": "playback_button",
+          "band_low": 3067,
+          "band_high": 3750,
+          "sample": 3408,
+          "basis": "Band 3067..3750, derived from the firmware's factory key-band table (scanner row 31, debug key K_PLAY, UI event 10, low word 0x38ef, high word 0x38ed); no other control on this wire accepts it. The sample is the band midpoint."
+        }
+      ]
+    }
+  ]
 }

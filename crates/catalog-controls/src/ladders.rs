@@ -389,6 +389,58 @@ mod tests {
     }
 
     #[test]
+    fn gfx100ii_ladders_declare_only_established_rungs() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../catalog/bodies/gfx100ii/controls.json"
+        );
+        let document: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let controls = PhysicalControls::decode_document(&document, path).unwrap();
+        controls.validate().unwrap();
+        let wires: Vec<_> = controls.ladders.iter().map(|ladder| ladder.wire).collect();
+        assert_eq!(
+            wires,
+            [
+                LadderWire::Adc { channel: 5 },
+                LadderWire::Adc { channel: 6 },
+                LadderWire::Adc { channel: 8 },
+            ]
+        );
+        assert!(
+            controls
+                .ladders
+                .iter()
+                .all(|ladder| ladder.released.is_none())
+        );
+        // MENU/OK, DISP/BACK and PLAY share ADC 8: three callbacks read it, so
+        // each declares only the sub-band the other two reject.
+        let (ladder, rung) = controls.ladder_rung("menu_ok_button").unwrap();
+        assert_eq!(ladder.wire, LadderWire::Adc { channel: 8 });
+        assert_eq!((rung.band_low, rung.band_high), (2102, 2325));
+        let (ladder, rung) = controls.ladder_rung("disp_back_button").unwrap();
+        assert_eq!(ladder.wire, LadderWire::Adc { channel: 8 });
+        assert_eq!((rung.band_low, rung.band_high), (2618, 3066));
+        let (ladder, rung) = controls.ladder_rung("playback_button").unwrap();
+        assert_eq!(ladder.wire, LadderWire::Adc { channel: 8 });
+        assert_eq!((rung.band_low, rung.band_high), (3067, 3750));
+        let (ladder, rung) = controls.ladder_rung("delete_button").unwrap();
+        assert_eq!(ladder.wire, LadderWire::Adc { channel: 5 });
+        assert_eq!((rung.band_low, rung.band_high), (2102, 2325));
+        let (ladder, rung) = controls.ladder_rung("q_button").unwrap();
+        assert_eq!(ladder.wire, LadderWire::Adc { channel: 6 });
+        assert_eq!((rung.band_low, rung.band_high), (2618, 3066));
+        for ladder in &controls.ladders {
+            assert!(ladder.basis.contains("key-band table"));
+            assert!(
+                ladder
+                    .rungs
+                    .iter()
+                    .all(|rung| rung.basis.contains("key-band table"))
+            );
+        }
+    }
+
+    #[test]
     fn rungs_hold_only_documented_momentary_identities() {
         for id in ["absent", "stick.center", "mode", "dial"] {
             let ladders = json!([register(0x34, json!(null), json!([rung(id, 0, 10, 5)]))]);
