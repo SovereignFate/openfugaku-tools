@@ -4468,6 +4468,72 @@ mod tests {
         assert_eq!(endpoint["part"]["kind"].as_str(), Some("power-controller"));
     }
 
+    /// The GFX100 II reset stage opens SSP7 (`0xff917000`) and writes the data
+    /// word `0x1b40` to `0xff917008` with GPIO 15.13 driven low. The block's
+    /// CR0 is `0xcf`, so the frame is 16-bit mode 3, and no GFX catalog part
+    /// matches that frame, so the body declares the port's unidentified-serial
+    /// peer at the witness select (reset descriptor row 3), which accepts
+    /// every frame.
+    /// Camera run: strict boot refuses `unmodeled MMIO write4 at 0xff917008,
+    /// CPU0 PC=0x5dd60 value=0x1b40: serial wire input is unconnected (16-bit
+    /// mode 3 word 0x1b40)` before the peer was declared.
+    #[test]
+    fn gfx_ssp7_selects_its_declared_unidentified_serial_peer() {
+        use super::{catalog_dram, device_windows};
+        use fujimod_catalog_resolution::ResolvedConfiguration;
+
+        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+        let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
+        let spi = windows
+            .iter()
+            .find(|window| window.base == 0xff91_7000)
+            .unwrap();
+        assert_eq!(spi.kind, "pl022");
+        assert_eq!(spi.options["wire"]["kind"].as_str(), Some("gpio-selected"));
+        let endpoints = spi.options["wire"]["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints[0].as_table().unwrap();
+        let select = endpoint["select"].as_table().unwrap();
+        assert_eq!(select["port"].as_integer(), Some(15));
+        assert_eq!(select["pin"].as_integer(), Some(13));
+        assert_eq!(select["active_high"].as_bool(), Some(false));
+        assert_eq!(endpoint["part"]["kind"].as_str(), Some("generic-sink"));
+    }
+
+    /// The GFX100 II stock SSP open routine writes IMSC `0xf` on SSP3
+    /// (`0xff913014`) and then a data word at `0xff913008`, the same PL022
+    /// register writes it makes on the polled spi8, with GPIO 11.4 driven low.
+    /// Reset descriptor row 13 (`0x1a13d18`) names controller 3 with select
+    /// `0xb0004` (GPIO 11.4, active low) and 8-bit words, so the port is
+    /// declared polled with one chip-selected unidentified serial peer (row 7
+    /// names the same controller with no select as the reset stage).
+    /// Camera run: strict boot refuses `SPI requires exactly one selected
+    /// endpoint, found []` at `0xff913008`, CPU3 PC=0x5dd60, before the peer
+    /// was declared.
+    #[test]
+    fn gfx_ssp3_selects_its_declared_unidentified_serial_peer() {
+        use super::{catalog_dram, device_windows};
+        use fujimod_catalog_resolution::ResolvedConfiguration;
+
+        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+        let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
+        let spi = windows
+            .iter()
+            .find(|window| window.base == 0xff91_3000)
+            .unwrap();
+        // A polled controller takes the IMSC 0xf write as an interrupt-clear and
+        // publishes no line, and routes a transfer to its one selected peer.
+        assert_eq!(spi.kind, "spi-controller");
+        let endpoints = spi.options["endpoints"].as_array().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints[0].as_table().unwrap();
+        let select = endpoint["select"].as_table().unwrap();
+        assert_eq!(select["port"].as_integer(), Some(11));
+        assert_eq!(select["pin"].as_integer(), Some(4));
+        assert_eq!(select["active_high"].as_bool(), Some(false));
+        assert_eq!(endpoint["part"]["kind"].as_str(), Some("generic-sink"));
+    }
+
     #[test]
     fn gfx_ssp5_is_a_generic_window_with_its_declared_dma_requests() {
         use super::{catalog_dram, device_windows};
