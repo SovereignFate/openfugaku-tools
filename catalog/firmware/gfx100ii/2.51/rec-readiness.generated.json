@@ -1,0 +1,38 @@
+{
+  "$schema": "https://fujimod.com/schemas/rec-readiness.generated.schema.json",
+  "schema": 1,
+  "id": "gfx100ii-251-rec-readiness",
+  "firmware_id": "gfx100ii-251",
+  "firmware_sha256": "cae1d15051466b1fb1467e5910269a4056aba05ad7c0c3181668bc78530cbc59",
+  "ui_mode": {
+    "address": 43779048,
+    "bytes": 4
+  },
+  "pending_mode": {
+    "address": 43779060,
+    "bytes": 4
+  },
+  "system_mode": {
+    "address": 44641520,
+    "bytes": 4
+  },
+  "menu_active": {
+    "address": 39797328,
+    "bytes": 4
+  },
+  "rec_ui_mode": 3,
+  "rec_system_mode": 1,
+  "settle_milliseconds": 2000,
+  "identity_checks": [
+    {
+      "address": 22602340,
+      "size": 36,
+      "sha256": "396c59141fb0ed5e5e64f93f3dab4bcd15870113ba0c1deb275f7381df440cdf"
+    },
+    {
+      "address": 52683700,
+      "size": 180,
+      "sha256": "b01ab01e92360fa938581c67a514ae28f59d364a7600d306f8025e2c0bbf754e"
+    }
+  ]
+}
