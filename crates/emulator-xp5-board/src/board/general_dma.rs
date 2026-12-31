@@ -367,13 +367,22 @@ pub fn register_all(
         .filter(|w| matches!(w.kind.as_str(), "gpio" | "gpio-port3"))
         .map(|w| bus.at(w.base))
         .collect::<Result<Vec<_>, _>>()?;
+    // A paced capture port can reassert its DMA request when a word finishes.
     for &pair in &pairs {
-        bus.depend_on(pair, serials.iter().chain(&views).copied().collect())?;
+        bus.depend_on(
+            pair,
+            serials
+                .iter()
+                .chain(&views)
+                .chain(&captures)
+                .copied()
+                .collect(),
+        )?;
     }
     for serial in serials {
         bus.depend_on(serial, pairs.iter().chain(&pins).copied().collect())?;
     }
-    // A DMA word can latch a sequencer capture: its deadline follows the channel banks.
+    // A DMA word can schedule a capture or panel deadline in the other direction.
     for capture in captures {
         bus.depend_on(capture, pairs.clone())?;
     }

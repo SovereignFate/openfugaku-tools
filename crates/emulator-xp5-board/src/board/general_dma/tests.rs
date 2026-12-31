@@ -1,4 +1,6 @@
 use super::*;
+use fujimod_catalog_resolution::ResolvedConfiguration;
+use fujimod_emulator::board::bus::{Bus, Mode};
 use fujimod_emulator_devices::Cx;
 use fujimod_emulator_devices::test_host::recording::RecordingHost;
 use fujimod_emulator_devices::xp5::pins::Pins;
@@ -132,6 +134,99 @@ impl Fixture {
         self.host.ram[0x1100..0x1100 + bytes.len()].to_vec()
     }
 }
+#[test]
+fn gfx_panel_dma_completes_without_other_bus_traffic() {
+    const BANK: u64 = 0xff930000;
+    const TRANSMIT: u64 = 0xff928024;
+    const SOURCE: usize = 0x1000;
+    const WORD_NS: u64 = 16_000;
+    const PAYLOAD_WORDS: u64 = 320 * 16 + 1;
+
+    let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
+    let mut windows =
+        crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
+    windows.retain(|w| {
+        matches!(
+            w.kind.as_str(),
+            "general-dma" | "dma-address-high" | "dma-request-routing" | "input-capture"
+        )
+    });
+    let mut graph = DeviceGraph::new();
+    register_all(
+        &mut graph,
+        &windows,
+        Some(4),
+        Pins::shared(),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let mut bus = Bus::from_graph_one_bus(Mode::Strict, graph).unwrap();
+    let mut ram = vec![0; SOURCE];
+    for row in 1..=320u16 {
+        let header = 0x78c1_8000 | u32::from(row.reverse_bits() >> 7);
+        ram.extend(header.to_le_bytes());
+        for _ in 0..15 {
+            ram.extend(0x78c1_ffffu32.to_le_bytes());
+        }
+    }
+    ram.extend(0x78d1_0000u32.to_le_bytes());
+    // The trailing control beat cannot be accepted until the terminator arrives.
+    ram.extend(0x0007_0000u32.to_le_bytes());
+    let count = (ram.len() - SOURCE - 1) as u64;
+    let mut host = RecordingHost {
+        ram,
+        ..Default::default()
+    };
+    for (address, value) in [
+        (0xff90e500, 0x0001_001f), // Route request 31 to channel 0.
+        (BANK, 0x1000_0000),
+        (BANK + 0x10, count),
+        (BANK + 0x14, SOURCE as u64),
+        (BANK + 0x18, TRANSMIT),
+        (BANK + 0x1c, 0x0002_0000), // Incrementing 32-bit source.
+        (BANK + 0x20, 0x0002_0004), // Fixed 32-bit destination.
+        (BANK + 0x28, 0x1020_9011),
+    ] {
+        bus.access(&mut host, 4, 0, address, 4, Some(value))
+            .unwrap();
+    }
+
+    let mut deadlines = BTreeMap::new();
+    let mut events = 0;
+    loop {
+        for (id, at) in bus.changed_deadlines(host.now) {
+            if let Some(at) = at {
+                deadlines.insert(id, at);
+            } else {
+                deadlines.remove(&id);
+            }
+        }
+        let Some((id, at)) = deadlines
+            .iter()
+            .map(|(&id, &at)| (id, at))
+            .min_by_key(|&(_, at)| at)
+        else {
+            break;
+        };
+        assert!((host.now..=PAYLOAD_WORDS * WORD_NS).contains(&at));
+        events += 1;
+        assert!(events <= PAYLOAD_WORDS + 1, "panel DMA did not settle");
+        assert!(host.core_irqs.is_empty() && host.irqs.is_empty());
+        deadlines.remove(&id);
+        host.now = at;
+        bus.event(&mut host, id, None).unwrap();
+    }
+    assert_eq!(
+        host.core_irqs,
+        [(4, 83, true)],
+        "stopped at {} ns",
+        host.now
+    );
+    assert_eq!(host.irqs, [(237, true)]);
+    assert_eq!(host.now, PAYLOAD_WORDS * WORD_NS);
+}
+
 #[test]
 fn a53_software_dma_completion_is_per_channel_and_acknowledged() {
     let mut f = Fixture::with_dma(json!({"companion_irq_base":83,"a53_irq_base":237}));
