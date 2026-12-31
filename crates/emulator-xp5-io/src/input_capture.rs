@@ -54,7 +54,7 @@ use fujimod_emulator_devices::{
     dma::{self, Direction},
 };
 use fujimod_emulator_ip::socionext::input_capture::Bank;
-use fujimod_emulator_parts_io::{memory_lcd, panel_word_stream};
+use fujimod_emulator_parts_memory_lcd::{memory_lcd, panel_word_stream};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -1152,9 +1152,9 @@ mod tests {
             assert_eq!(stream.peer().row_writes(), 1);
             assert_eq!(stream.peer().updates(), 1);
             let raster = stream.peer().raster();
-            for column in 0..240usize {
+            for (column, value) in raster.iter().enumerate().take(240usize) {
                 assert_eq!(
-                    raster[column],
+                    *value,
                     if word & (0x8000 >> (column % 16)) != 0 {
                         255
                     } else {

@@ -41,6 +41,7 @@
       "fujimod-emulator-parts-cyw43455-fullmac",
       "fujimod-emulator-parts-cyw43455-wire",
       "fujimod-emulator-parts-io",
+      "fujimod-emulator-parts-memory-lcd",
       "fujimod-emulator-parts-usb",
       "fujimod-emulator-parts-wifi",
       "fujimod-emulator-parts-wifi-network",

@@ -3441,6 +3441,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fujimod-emulator-parts-memory-lcd"
+version = "0.1.0"
+dependencies = [
+ "fujimod-emulator-devices",
+ "fujimod-workspace-hack",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fujimod-emulator-parts-sensor"
 version = "0.1.0"
 dependencies = [
@@ -3750,6 +3760,7 @@ dependencies = [
  "fujimod-emulator-parts-cyw43455",
  "fujimod-emulator-parts-io",
  "fujimod-emulator-parts-lens",
+ "fujimod-emulator-parts-memory-lcd",
  "fujimod-workspace-hack",
  "serde",
  "serde_json",

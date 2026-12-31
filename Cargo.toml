@@ -101,6 +101,7 @@ members = [
   "crates/emulator-parts-cyw43455-fullmac",
   "crates/emulator-parts-cyw43455-wire",
   "crates/emulator-parts-io",
+  "crates/emulator-parts-memory-lcd",
   "crates/emulator-parts-usb",
   "crates/emulator-parts-wifi",
   "crates/emulator-parts-wifi-network",
@@ -243,6 +244,7 @@ fujimod-emulator-parts-cyw43455 = { path = "crates/emulator-parts-cyw43455", ver
 fujimod-emulator-parts-cyw43455-fullmac = { path = "crates/emulator-parts-cyw43455-fullmac", version = "0.1.0" }
 fujimod-emulator-parts-cyw43455-wire = { path = "crates/emulator-parts-cyw43455-wire", version = "0.1.0" }
 fujimod-emulator-parts-io = { path = "crates/emulator-parts-io", version = "0.1.0" }
+fujimod-emulator-parts-memory-lcd = { path = "crates/emulator-parts-memory-lcd", version = "0.1.0" }
 fujimod-emulator-parts-usb = { path = "crates/emulator-parts-usb", version = "0.1.0" }
 fujimod-emulator-parts-wifi = { path = "crates/emulator-parts-wifi", version = "0.1.0" }
 fujimod-emulator-parts-wifi-network = { path = "crates/emulator-parts-wifi-network", version = "0.1.0" }
